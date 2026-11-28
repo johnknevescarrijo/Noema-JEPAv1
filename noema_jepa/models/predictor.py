@@ -246,7 +246,7 @@ class CJEPAObjectPredictor(nn.Module):
         Args:
             slots_seq: Sequence of slot states [B, T, num_slots, embed_dim].
             actions: Optional action tensor [B, T, action_dim] or [B, action_dim].
-            c_scene: Semantic context [B, embed_dim] or None.
+            c_scene: Semantic context [B, embed_dim] or per-step [B, T, embed_dim] / [B, T-1, embed_dim].
             modulation_scale: FiLM scale multiplier.
 
         Returns:
@@ -258,10 +258,11 @@ class CJEPAObjectPredictor(nn.Module):
             act_t = None
             if actions is not None:
                 act_t = actions[:, t] if actions.ndim == 3 else actions
+            c_t = c_scene[:, t] if (c_scene is not None and c_scene.ndim == 3) else c_scene
             pred_t = self.predict_next_step(
                 slots=slots_seq[:, t],
                 action=act_t,
-                c_scene=c_scene,
+                c_scene=c_t,
                 modulation_scale=modulation_scale,
             )
             pred_steps.append(pred_t)
