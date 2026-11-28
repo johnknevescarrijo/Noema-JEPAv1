@@ -18,7 +18,7 @@ class NoemaConfig:
     - slot_dim: 288
     - num_slots: 8
     - vlm_dim: 1536
-    - vicreg_proj_dim: 1024
+    - vicreg_proj_dim: 768
     """
 
     # --- Input Dimensions ---
@@ -57,7 +57,7 @@ class NoemaConfig:
     # --- EMA Target Encoder (v2) ---
     use_ema_target: bool = True
     ema_decay_base: float = 0.996
-    ema_decay_max: float = 1.0
+    ema_decay_max: float = 0.9996
 
     # --- Temporal Slot Tracking (SAVi-style) & Multi-Step Rollout (v2) ---
     use_temporal_slot_tracking: bool = True  # Frame-by-frame recurrent slot tracking when video 5D [B, T, C, H, W] is provided
@@ -115,6 +115,7 @@ class NoemaConfig:
     weight_decay: float = 1e-4
     use_scheduler: bool = True  # CosineAnnealingLR with warmup enabled by default
     warmup_steps: int = 50      # Linear warmup steps for stable representation formation
+    total_steps: int = 50_000   # Total training steps for LR and EMA cosine schedules
     use_amp: bool = True
     amp_dtype: str = "bfloat16" # Native brain floating point for A100/L4 (zero GradScaler overhead)
     grad_clip_norm: float = 1.0

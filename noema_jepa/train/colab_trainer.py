@@ -10,7 +10,7 @@ Engineered with:
 import math
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -20,6 +20,49 @@ from noema_jepa.config import NoemaConfig
 from noema_jepa.losses.vicreg import NoemaWorldModelLoss
 from noema_jepa.models.noema_jepa import NoemaJEPA
 from noema_jepa.monitoring.variance_watchdog import VarianceWatchdog, WatchdogReport
+
+
+_NO_DECAY_NAME_TOKENS = (
+    "pos_embed",
+    "temporal_embed",
+    "slot_queries",
+    "slots_mu",
+    "slots_log_sigma",
+    "mask_token",
+    "slot_pos_embed",
+    "fallback_context",
+    "alpha",
+    "norm",
+)
+
+
+def build_optimizer_param_groups(
+    model: nn.Module,
+    weight_decay: float,
+) -> List[Dict[str, Any]]:
+    """
+    Splits trainable parameters into weight-decayed and non-decayed groups.
+    Excludes frozen parameters (e.g. EMA target encoder) and disables weight decay
+    on 1D/0D tensors (biases, LayerNorm, scalars) and positional/slot/gate tokens.
+    """
+    decay_params: List[nn.Parameter] = []
+    no_decay_params: List[nn.Parameter] = []
+
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        lname = name.lower()
+        if param.ndim < 2 or any(tok in lname for tok in _NO_DECAY_NAME_TOKENS):
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+
+    groups: List[Dict[str, Any]] = []
+    if decay_params:
+        groups.append({"params": decay_params, "weight_decay": weight_decay})
+    if no_decay_params:
+        groups.append({"params": no_decay_params, "weight_decay": 0.0})
+    return groups
 
 
 class ColabTrainer:
@@ -37,9 +80,14 @@ class ColabTrainer:
         watchdog: Optional[VarianceWatchdog] = None,
         config: Optional[NoemaConfig] = None,
         device: Optional[Union[str, torch.device]] = None,
+        total_steps: Optional[int] = None,
     ) -> None:
         self.config = config or getattr(model, "config", NoemaConfig())
         cfg = self.config
+        self.total_steps = max(
+            1,
+            int(total_steps if total_steps is not None else getattr(cfg, "total_steps", 50_000)),
+        )
 
         # Device configuration
         if device is None:
@@ -58,10 +106,10 @@ class ColabTrainer:
 
         # Optimizer
         if optimizer is None:
+            param_groups = build_optimizer_param_groups(self.model, cfg.weight_decay)
             self.optimizer = torch.optim.AdamW(
-                self.model.parameters(),
+                param_groups,
                 lr=cfg.learning_rate,
-                weight_decay=cfg.weight_decay,
                 betas=(0.9, 0.95),
             )
         else:
@@ -70,7 +118,7 @@ class ColabTrainer:
         # Scheduler (automatic Cosine Annealing with Warmup if enabled)
         if scheduler is None and getattr(cfg, "use_scheduler", False):
             warmup = max(1, getattr(cfg, "warmup_steps", 50))
-            total = max(warmup + 1, getattr(cfg, "total_steps", 1000))
+            total = max(warmup + 1, self.total_steps)
 
             def lr_lambda(step: int) -> float:
                 if step < warmup:
@@ -200,21 +248,22 @@ class ColabTrainer:
             self.scaler.unscale_(self.optimizer)
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.grad_clip_norm)
 
+        scale_before = self.scaler.get_scale() if self.scaler.is_enabled() else None
         self.scaler.step(self.optimizer)
         self.scaler.update()
+        step_executed = (not self.scaler.is_enabled()) or (self.scaler.get_scale() >= scale_before)
 
-        # Update EMA target encoder (v2) with cosine scheduled momentum
-        if getattr(self.config, "use_ema_target", True):
-            total_steps = max(getattr(self.config, "total_steps", 1000), 1)
-            progress = min(1.0, float(self.global_step) / float(total_steps))
+        # Update EMA target encoder (v2) with cosine scheduled momentum only when optimizer stepped
+        if step_executed and getattr(self.config, "use_ema_target", True):
+            progress = min(1.0, float(self.global_step) / float(self.total_steps))
             m_base = getattr(self.config, "ema_decay_base", 0.996)
-            m_max = getattr(self.config, "ema_decay_max", 1.0)
+            m_max = getattr(self.config, "ema_decay_max", 0.9996)
             ema_momentum = m_max - (m_max - m_base) * (math.cos(math.pi * progress) + 1.0) / 2.0
             raw_model = getattr(self.model, "_orig_mod", self.model)
             if hasattr(raw_model, "update_ema"):
                 raw_model.update_ema(ema_momentum)
 
-        if self.scheduler is not None:
+        if step_executed and self.scheduler is not None:
             self.scheduler.step()
 
         # Real-time Variance Watchdog verification and dynamic feedback

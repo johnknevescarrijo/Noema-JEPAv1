@@ -23,6 +23,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader, ConcatDataset
 from torchvision import transforms
+from torchvision.transforms import functional as TF
 from PIL import Image, ImageDraw
 
 from noema_jepa.think_branch.vllm_extractor import DiskEmbeddingCache
@@ -32,21 +33,72 @@ from noema_jepa.think_branch.vllm_extractor import DiskEmbeddingCache
 # Default Transformations
 # ---------------------------------------------------------------------------
 
-def get_default_transforms(image_size: int = 128, is_train: bool = True) -> transforms.Compose:
+def get_default_transforms(
+    image_size: int = 128,
+    is_train: bool = True,
+    allow_horizontal_flip: bool = True,
+) -> transforms.Compose:
     """Returns standardized image transformations for Noema-JEPA."""
-    if is_train:
-        return transforms.Compose([
-            transforms.Resize((image_size, image_size)),
-            transforms.RandomHorizontalFlip(p=0.5),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ])
+    ops: List[Any] = [transforms.Resize((image_size, image_size))]
+    if is_train and allow_horizontal_flip:
+        ops.append(transforms.RandomHorizontalFlip(p=0.5))
+    ops.extend([
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+    ])
+    return transforms.Compose(ops)
+
+
+def _strip_random_hflip(transform: Callable) -> Tuple[Callable, float]:
+    """Extracts any RandomHorizontalFlip probability and returns a flip-free per-frame transform."""
+    if isinstance(transform, transforms.Compose):
+        hflip_p = 0.0
+        clean_ops = []
+        for op in transform.transforms:
+            if isinstance(op, transforms.RandomHorizontalFlip):
+                hflip_p = max(hflip_p, float(op.p))
+            else:
+                clean_ops.append(op)
+        return transforms.Compose(clean_ops), hflip_p
+    return transform, 0.0
+
+
+def apply_video_transform(
+    pil_frames: List[Image.Image],
+    transform: Optional[Callable] = None,
+    image_size: int = 128,
+    random_hflip_p: Optional[float] = None,
+    is_train: bool = False,
+    allow_horizontal_flip: bool = True,
+) -> torch.Tensor:
+    """
+    Applies spatial transforms consistently across all T frames of a video clip.
+    Any horizontal flip decision is sampled ONCE per clip, never per frame.
+    """
+    if len(pil_frames) == 0:
+        return torch.empty(0, 3, image_size, image_size)
+
+    if transform is None:
+        per_frame_tf: Callable = get_default_transforms(
+            image_size, is_train=is_train, allow_horizontal_flip=False
+        )
+        inferred_p = 0.5 if (is_train and allow_horizontal_flip) else 0.0
     else:
-        return transforms.Compose([
-            transforms.Resize((image_size, image_size)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ])
+        per_frame_tf, inferred_p = _strip_random_hflip(transform)
+
+    flip_p = inferred_p if random_hflip_p is None else float(random_hflip_p)
+    if random_hflip_p is None and flip_p == 0.0 and is_train and allow_horizontal_flip:
+        flip_p = 0.5
+    if not allow_horizontal_flip:
+        flip_p = 0.0
+
+    do_flip = flip_p > 0.0 and random.random() < flip_p
+    tensors = []
+    for img in pil_frames:
+        if do_flip:
+            img = TF.hflip(img)
+        tensors.append(per_frame_tf(img))
+    return torch.stack(tensors, dim=0)
 
 
 def read_video_frames(
@@ -54,6 +106,8 @@ def read_video_frames(
     num_frames: int = 4,
     transform: Optional[Callable] = None,
     image_size: int = 128,
+    is_train: bool = False,
+    allow_horizontal_flip: bool = True,
 ) -> torch.Tensor:
     """
     High-throughput video reader supporting .mp4 files with multi-backend fallback:
@@ -122,7 +176,6 @@ def read_video_frames(
             pass
 
     # Fallback if no frames could be extracted
-    default_tf = transform or get_default_transforms(image_size, is_train=False)
     if len(frames_list) == 0:
         return torch.zeros(num_frames, 3, image_size, image_size)
 
@@ -130,9 +183,14 @@ def read_video_frames(
     while len(frames_list) < num_frames:
         frames_list.append(frames_list[-1])
 
-    # Convert and stack
-    tensors = [default_tf(img) for img in frames_list[:num_frames]]
-    return torch.stack(tensors, dim=0)
+    # Apply spatial transforms consistently across the entire clip
+    return apply_video_transform(
+        frames_list[:num_frames],
+        transform=transform,
+        image_size=image_size,
+        is_train=is_train,
+        allow_horizontal_flip=allow_horizontal_flip,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -160,12 +218,18 @@ class BaseNoemaDataset(Dataset):
         cache: Optional[DiskEmbeddingCache] = None,
         cache_dir: Optional[Union[str, Path]] = None,
         max_samples: Optional[int] = None,
+        allow_horizontal_flip: bool = True,
     ) -> None:
         super().__init__()
         self.split = split
         self.image_size = image_size
         self.num_frames = num_frames
-        self.transform = transform or get_default_transforms(image_size, is_train=(split == "train"))
+        self.allow_horizontal_flip = allow_horizontal_flip
+        self.transform = transform or get_default_transforms(
+            image_size,
+            is_train=(split == "train"),
+            allow_horizontal_flip=(allow_horizontal_flip and num_frames <= 1),
+        )
         self.max_samples = max_samples
 
         if cache is not None:
@@ -430,6 +494,7 @@ class CLEVRDataset(BaseNoemaDataset):
             cache=cache,
             cache_dir=cache_dir,
             max_samples=max_samples,
+            allow_horizontal_flip=False,
         )
         self.root = Path(root)
         self.download = download
@@ -913,6 +978,7 @@ class CLEVRERDataset(BaseNoemaDataset):
             cache=cache,
             cache_dir=cache_dir,
             max_samples=max_samples,
+            allow_horizontal_flip=False,
         )
         self.root = Path(root)
         self.num_chunks = num_chunks
@@ -1023,6 +1089,8 @@ class CLEVRERDataset(BaseNoemaDataset):
             num_frames=self.num_frames,
             transform=self.transform,
             image_size=self.image_size,
+            is_train=(self.split == "train"),
+            allow_horizontal_flip=self.allow_horizontal_flip,
         )
 
         # Contextual prompt from annotations
@@ -1085,6 +1153,7 @@ class SomethingSomethingV2Dataset(BaseNoemaDataset):
             cache=cache,
             cache_dir=cache_dir,
             max_samples=max_samples,
+            allow_horizontal_flip=False,
         )
         self.root = Path(root)
         self.synthetic_fallback = synthetic_fallback
@@ -1130,11 +1199,14 @@ class SomethingSomethingV2Dataset(BaseNoemaDataset):
         else:
             # Uniformly subsample num_frames
             indices = np.linspace(0, len(frame_files) - 1, self.num_frames, dtype=int)
-            sampled_frames = []
-            for i in indices:
-                img = Image.open(frame_files[i]).convert("RGB")
-                sampled_frames.append(self.transform(img))
-            tensor = torch.stack(sampled_frames, dim=0)
+            pil_frames = [Image.open(frame_files[i]).convert("RGB") for i in indices]
+            tensor = apply_video_transform(
+                pil_frames,
+                transform=self.transform,
+                image_size=self.image_size,
+                is_train=(self.split == "train"),
+                allow_horizontal_flip=False,
+            )
 
         vlm_prompt = (
             f"Something-Something V2 action video clip ID {vdir.name}. "
@@ -1551,6 +1623,7 @@ class KubricMOViDataset(BaseNoemaDataset):
             cache=cache,
             cache_dir=cache_dir,
             max_samples=max_samples,
+            allow_horizontal_flip=False,
         )
         self.root = Path(root)
         self.movi_split = movi_split.lower()
@@ -1633,6 +1706,8 @@ class KubricMOViDataset(BaseNoemaDataset):
                 num_frames=self.num_frames,
                 transform=self.transform,
                 image_size=self.image_size,
+                is_train=(self.split == "train"),
+                allow_horizontal_flip=self.allow_horizontal_flip,
             )
             vlm_prompt = (
                 f"Kubric {self.movi_split.upper()} rigid-body dynamics video clip {vpath.stem}. "
@@ -1647,11 +1722,14 @@ class KubricMOViDataset(BaseNoemaDataset):
                 tensor = torch.zeros(self.num_frames, 3, self.image_size, self.image_size)
             else:
                 indices = np.linspace(0, len(frame_files) - 1, self.num_frames, dtype=int)
-                sampled_frames = []
-                for i in indices:
-                    img = Image.open(frame_files[i]).convert("RGB")
-                    sampled_frames.append(self.transform(img))
-                tensor = torch.stack(sampled_frames, dim=0)
+                pil_frames = [Image.open(frame_files[i]).convert("RGB") for i in indices]
+                tensor = apply_video_transform(
+                    pil_frames,
+                    transform=self.transform,
+                    image_size=self.image_size,
+                    is_train=(self.split == "train"),
+                    allow_horizontal_flip=self.allow_horizontal_flip,
+                )
 
             vlm_prompt = (
                 f"Kubric {self.movi_split.upper()} physical simulation clip {sdir.name}. "
@@ -2036,11 +2114,11 @@ def build_noema_dataloader(
     }
 
     if num_workers > 0:
-        loader_kwargs["persistent_workers"] = True if persistent_workers is None else persistent_workers
-        if prefetch_factor is not None:
-            loader_kwargs["prefetch_factor"] = prefetch_factor
-    elif persistent_workers is not None and persistent_workers:
-        loader_kwargs["persistent_workers"] = persistent_workers
+        loader_kwargs["persistent_workers"] = True if persistent_workers is None else bool(persistent_workers)
+        loader_kwargs["prefetch_factor"] = 2 if prefetch_factor is None else prefetch_factor
+    else:
+        loader_kwargs["persistent_workers"] = False
+        loader_kwargs["prefetch_factor"] = None
 
     loader = DataLoader(**loader_kwargs)
     return loader

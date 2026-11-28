@@ -349,6 +349,7 @@ class NoemaJEPA(nn.Module):
             "pred_masked_slots": pred_masked_slots,
             "target_masked_slots": target_masked_slots,
             "all_pred_slots": all_pred_slots,
+            "student_slots": student_slots,
             "target_slots": target_slots,
             "context_slots": context_slots,
             "pred_vicreg_proj": pred_vicreg_proj,
