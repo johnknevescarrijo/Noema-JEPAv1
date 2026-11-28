@@ -97,8 +97,8 @@ class SpatialPatchEncoder(nn.Module):
                 temp_emb = temp_interp.permute(0, 2, 1).unsqueeze(2)  # [1, T, 1, D]
 
             patches = patches + temp_emb
-            # Flatten spatial and temporal dimensions into a single sequence: [B, T * N_patches, D]
-            tokens = rearrange(patches, "b t n d -> b (t n) d")
+            # Flatten batch and temporal dimensions so each frame is encoded independently (zero future leakage)
+            tokens = rearrange(patches, "b t n d -> (b t) n d")
         else:
             B, C, H, W = x.shape
             patches = self.patch_embed(x)  # [B, D, H_grid, W_grid]
@@ -110,8 +110,10 @@ class SpatialPatchEncoder(nn.Module):
 
         tokens = self.norm(tokens)
         if is_video and return_per_frame:
-            return rearrange(tokens, "b (t n) d -> b t n d", t=T, n=self.num_patches)
-        elif (not is_video) and return_per_frame:
+            return rearrange(tokens, "(b t) n d -> b t n d", b=B, t=T)
+        elif is_video:
+            return rearrange(tokens, "(b t) n d -> b (t n) d", b=B, t=T)
+        elif return_per_frame:
             return tokens.unsqueeze(1)
         return tokens
 
@@ -192,10 +194,12 @@ class SlotAttention(nn.Module):
         self.eps = eps
         self.scale = slot_dim ** -0.5
 
-        # Slot initialization parameters (learned Gaussian distribution)
-        self.slots_mu = nn.Parameter(torch.randn(1, 1, slot_dim))
-        self.slots_log_sigma = nn.Parameter(torch.zeros(1, 1, slot_dim))
-        nn.init.xavier_uniform_(self.slots_mu)
+        # Deterministic learnable per-slot queries for 1-to-1 Student/Teacher index alignment
+        self.slot_queries = nn.Parameter(torch.empty(1, num_slots, slot_dim))
+        if num_slots <= slot_dim:
+            nn.init.orthogonal_(self.slot_queries[0])
+        else:
+            nn.init.xavier_uniform_(self.slot_queries)
 
         # Projections for spatial features and slots
         self.norm_inputs = nn.LayerNorm(in_features)
@@ -225,6 +229,21 @@ class SlotAttention(nn.Module):
         nn.init.zeros_(self.temporal_transition[-1].weight)
         nn.init.zeros_(self.temporal_transition[-1].bias)
 
+    def get_initial_slots(
+        self,
+        batch_size: int,
+        num_slots: Optional[int] = None,
+    ) -> torch.Tensor:
+        """
+        Returns deterministic initial slot queries [batch_size, K, slot_dim].
+        Safely repeats queries if K > self.num_slots.
+        """
+        K = num_slots if num_slots is not None else self.num_slots
+        if K <= self.num_slots:
+            return self.slot_queries[:, :K, :].expand(batch_size, K, -1)
+        repeats = math.ceil(K / self.num_slots)
+        return self.slot_queries.repeat(1, repeats, 1)[:, :K, :].expand(batch_size, K, -1)
+
     def forward(
         self,
         inputs: torch.Tensor,
@@ -236,7 +255,7 @@ class SlotAttention(nn.Module):
             inputs: Spatial feature tokens [B, N_patches, in_features].
             num_slots: Optional override for slot count.
             init_slots: Optional initial slot representations [B, K, slot_dim].
-                        If provided, bypasses learned Gaussian sampling (SAVi tracking).
+                        If provided, uses these initial queries directly (e.g. SAVi tracking or EMA alignment).
 
         Returns:
             Discovered object slots of shape [B, num_slots, slot_dim].
@@ -244,13 +263,11 @@ class SlotAttention(nn.Module):
         B, N, _ = inputs.shape
         K = num_slots if num_slots is not None else self.num_slots
 
-        # Initialize slot representations
+        # Initialize slot representations deterministically
         if init_slots is not None:
             slots = init_slots
         else:
-            mu = self.slots_mu.expand(B, K, -1)
-            sigma = self.slots_log_sigma.exp().expand(B, K, -1)
-            slots = mu + sigma * torch.randn_like(mu)
+            slots = self.get_initial_slots(B, K)
 
         # Project inputs to keys and values once
         inputs_norm = self.norm_inputs(inputs)
@@ -291,6 +308,7 @@ class SlotAttention(nn.Module):
         self,
         frame_features: torch.Tensor,
         num_slots: Optional[int] = None,
+        init_slots: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         SAVi-style recurrent slot propagation across a temporal sequence of frames.
@@ -298,6 +316,7 @@ class SlotAttention(nn.Module):
         Args:
             frame_features: Spatial features per frame of shape [B, T, N, in_features].
             num_slots: Optional override for slot count.
+            init_slots: Optional initial slot queries at t=0 of shape [B, K, slot_dim].
 
         Returns:
             trajectories: Slot states across all time steps [B, T, K, slot_dim].
@@ -312,7 +331,7 @@ class SlotAttention(nn.Module):
         for t in range(T):
             feat_t = frame_features[:, t]  # [B, N, in_features]
             if t == 0:
-                current_slots = self.forward(feat_t, num_slots=K, init_slots=None)
+                current_slots = self.forward(feat_t, num_slots=K, init_slots=init_slots)
             else:
                 pred_init = current_slots + self.temporal_transition(current_slots)
                 current_slots = self.forward(feat_t, num_slots=K, init_slots=pred_init)
