@@ -5,8 +5,9 @@ Real-time monitoring system designed to detect and prevent representation collap
 and FiLM overshadowing in contextually modulated JEPA architectures.
 """
 
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
@@ -38,7 +39,7 @@ class VarianceWatchdog:
     the global VLM reasoning from flattening distinct object slots.
     """
 
-    def __init__(self, config: Optional[NoemaConfig] = None) -> None:
+    def __init__(self, config: Optional[NoemaConfig] = None, max_history: int = 1000) -> None:
         self.config = config or NoemaConfig()
         cfg = self.config
 
@@ -54,7 +55,7 @@ class VarianceWatchdog:
         self.current_modulation_scale = cfg.initial_film_modulation_scale
 
         self.step_count = 0
-        self.history: List[WatchdogReport] = []
+        self.history: Deque[WatchdogReport] = deque(maxlen=max_history)
         self.collapse_warnings_total = 0
 
     def inspect_film_gates(self, model: nn.Module) -> float:
@@ -87,8 +88,15 @@ class VarianceWatchdog:
         """
         self.step_count += 1
 
-        batch_std = metrics.get("vicreg_std_pred", 1.0)
-        intra_scene_std = metrics.get("metric_intra_scene_std", 1.0)
+        raw_batch = metrics.get("metric_raw_slot_batch_std")
+        pred_batch = metrics.get("vicreg_std_pred")
+        batch_candidates = [v for v in (raw_batch, pred_batch) if v is not None]
+        batch_std = min(batch_candidates) if batch_candidates else 1.0
+
+        raw_intra = metrics.get("metric_raw_slot_intra_std")
+        pred_intra = metrics.get("metric_intra_scene_std")
+        intra_candidates = [v for v in (raw_intra, pred_intra) if v is not None]
+        intra_scene_std = min(intra_candidates) if intra_candidates else 1.0
 
         film_gate_norm = (
             self.inspect_film_gates(model) if model is not None else 0.05
@@ -118,20 +126,23 @@ class VarianceWatchdog:
 
         elif is_healthy:
             status = "HEALTHY"
+            actions: List[str] = []
             # Gradually restore towards nominal scale
             if self.current_modulation_scale < self.max_scale:
                 self.current_modulation_scale = min(
                     self.max_scale,
                     self.current_modulation_scale * self.recovery_rate,
                 )
-                action = f"Recovering FiLM scale -> {self.current_modulation_scale:.3f}"
+                actions.append(f"Recovering FiLM scale -> {self.current_modulation_scale:.3f}")
 
             if self.current_think_weight < self.nominal_think_weight:
                 self.current_think_weight = min(
                     self.nominal_think_weight,
                     self.current_think_weight * self.recovery_rate,
                 )
-                action += f", Think weight -> {self.current_think_weight:.4f}"
+                actions.append(f"Recovering Think weight -> {self.current_think_weight:.4f}")
+            if actions:
+                action = ", ".join(actions)
         else:
             status = "STABLE"
 
