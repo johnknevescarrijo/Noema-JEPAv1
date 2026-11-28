@@ -6,6 +6,7 @@ without learned codebook dictionaries, vector quantization (VQ) codebook collaps
 Bounded scalar quantization with Straight-Through Estimators (STE) guarantees 100% codebook stability.
 """
 
+import math
 from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
@@ -50,47 +51,64 @@ class FSQSlotQuantizer(nn.Module):
         if self.project_out.bias is not None:
             nn.init.zeros_(self.project_out.bias)
 
-        # Precompute basis multipliers and half-widths as persistent buffers
+        # Precompute FSQ Mentzer et al. (2023) bounding parameters and basis multipliers
+        eps = 1e-3
+        _half_l = []
+        _offsets = []
+        _shifts = []
         _half_widths = []
         _basis = []
         current_mult = 1
         for lev in self.levels:
-            _half_widths.append((lev - 1) / 2.0)
+            half_l = (lev - 1) * (1.0 - eps) / 2.0
+            offset = 0.0 if (lev % 2 == 1) else 0.5
+            shift = math.atanh(offset / half_l) if offset != 0.0 else 0.0
+            _half_l.append(half_l)
+            _offsets.append(offset)
+            _shifts.append(shift)
+            _half_widths.append(lev // 2)
             _basis.append(current_mult)
             current_mult *= lev
 
+        self.register_buffer("half_l", torch.tensor(_half_l, dtype=torch.float32))
+        self.register_buffer("offsets", torch.tensor(_offsets, dtype=torch.float32))
+        self.register_buffer("shifts", torch.tensor(_shifts, dtype=torch.float32))
         self.register_buffer("half_widths", torch.tensor(_half_widths, dtype=torch.float32))
         self.register_buffer("basis", torch.tensor(_basis, dtype=torch.long))
         self.register_buffer("levels_tensor", torch.tensor(self.levels, dtype=torch.long))
 
     def _quantize_bounded(self, z: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        Quantizes input z using scaled tanh and STE round.
+        Quantizes input z using Mentzer et al. (2023) asymmetric-safe scaled tanh and STE round.
+        For even levels (e.g., L=8), maps to {-4, -3, -2, -1, 0, 1, 2, 3}.
+        For odd levels (e.g., L=5), maps to {-2, -1, 0, 1, 2}.
+
         Returns:
-            z_q: STE quantized tensor in continuous space [-1, 1].
+            z_q: STE quantized tensor normalized to [-1, 1].
             indices: Discrete codebook integer indices in [0, total_codes - 1].
         """
+        half_l = self.half_l.to(z.device, dtype=z.dtype)
+        offset = self.offsets.to(z.device, dtype=z.dtype)
+        shift = self.shifts.to(z.device, dtype=z.dtype)
         half_w = self.half_widths.to(z.device, dtype=z.dtype)
-        # Scaled tanh bounded in [-half_w, half_w]
-        # Adding small margin (0.5 - eps) ensures values comfortably span all integer buckets
-        scale = half_w
-        z_bounded = torch.tanh(z) * scale
 
-        # Round to nearest integer: bucket in [-floor(L/2), +floor(L/2)]
+        # Mentzer et al. (2023) bound: tanh(z + shift) * half_l - offset
+        z_bounded = torch.tanh(z + shift) * half_l - offset
+
+        # Round to nearest integer bucket
         z_rounded = torch.round(z_bounded)
 
         # Straight-Through Estimator: forward z_rounded, backward z_bounded
         z_ste = z_bounded + (z_rounded - z_bounded).detach()
 
-        # Normalize z_ste back to normalized range [-1.0, 1.0] for stable projection back
-        z_q = z_ste / (half_w.clamp(min=1.0))
+        # Normalize z_ste to [-1.0, 1.0] for stable projection back
+        z_q = z_ste / half_w.clamp(min=1.0)
 
-        # Discrete integer indices for codebook tracking:
-        # Shift buckets so min value is 0: c_d in [0, L_d - 1]
-        c = (z_rounded + half_w).round().long()
-        # Clamp to ensure indices strictly in [0, L_d - 1]
+        # Discrete integer indices without .5 rounding error:
+        # c_d in [0, L_d - 1]
         levels_t = self.levels_tensor.to(z.device)
-        c = torch.clamp(c, min=torch.zeros_like(levels_t), max=levels_t - 1)
+        c = (z_rounded.long() + (levels_t // 2)).clamp(min=0)
+        c = torch.minimum(c, levels_t - 1)
 
         basis_t = self.basis.to(z.device)
         indices = (c * basis_t).sum(dim=-1)  # shape: z.shape[:-1]

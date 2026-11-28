@@ -32,14 +32,21 @@ class ThinkJEPABridge(nn.Module):
             nn.Linear(embed_dim, embed_dim),
         )
 
-    def forward(self, think_embeddings: Optional[torch.Tensor] = None, batch_size: int = 1) -> torch.Tensor:
+    def forward(
+        self,
+        think_embeddings: Optional[torch.Tensor] = None,
+        batch_size: int = 1,
+        return_sequence: bool = False,
+    ) -> torch.Tensor:
         """
         Args:
             think_embeddings: Optional [B, vlm_dim] or [B, T, vlm_dim] semantic context vectors from frozen VLM.
             batch_size: Used if think_embeddings is None to generate matching batch dimension.
+            return_sequence: If True and think_embeddings is 3D [B, T, vlm_dim], returns [B, T, embed_dim]
+                             projected per-frame without temporal pooling (zero future leakage).
 
         Returns:
-            Projected scene context vector c_scene of shape [B, embed_dim].
+            Projected scene context vector c_scene of shape [B, embed_dim] (or [B, T, embed_dim]).
         """
         if (
             think_embeddings is None
@@ -52,12 +59,14 @@ class ThinkJEPABridge(nn.Module):
             # Handle 1D tensor [vlm_dim] -> [1, vlm_dim]
             if emb.ndim == 1:
                 emb = emb.unsqueeze(0)
-            # Handle 3D tensor [B, T, vlm_dim] -> pool over temporal dimension to [B, vlm_dim]
+            # Handle 3D tensor [B, T, vlm_dim]
             elif emb.ndim == 3:
-                emb = emb.mean(dim=1)
+                if return_sequence:
+                    return self.projector(emb)  # [B, T, embed_dim] per-frame projection
+                emb = emb[:, 0]  # t=0 only to prevent future leakage
             # Handle flattened temporal batch [B*T, vlm_dim] when batch_size B is provided
             elif emb.ndim == 2 and batch_size > 0 and emb.size(0) != batch_size and (emb.size(0) % batch_size == 0):
-                emb = emb.view(batch_size, -1, self.vlm_dim).mean(dim=1)
+                emb = emb.view(batch_size, -1, self.vlm_dim)[:, 0]
 
         return self.projector(emb)
 
@@ -107,6 +116,8 @@ class NoemaJEPA(nn.Module):
                 p.requires_grad = False
             for p in self.target_slot_attention.parameters():
                 p.requires_grad = False
+            self.target_encoder.eval()
+            self.target_slot_attention.eval()
 
         # 4. FSQ Symbolic Slot Quantizer (v2)
         if getattr(cfg, "use_fsq_quantizer", True):
@@ -158,6 +169,16 @@ class NoemaJEPA(nn.Module):
             nn.GELU(),
             nn.Linear(cfg.embed_dim, cfg.embed_dim),
         )
+
+    def train(self, mode: bool = True) -> "NoemaJEPA":
+        """Keep EMA teacher modules permanently in eval() mode."""
+        super().train(mode)
+        if getattr(self.config, "use_ema_target", True):
+            if hasattr(self, "target_encoder"):
+                self.target_encoder.eval()
+            if hasattr(self, "target_slot_attention"):
+                self.target_slot_attention.eval()
+        return self
 
     @torch.no_grad()
     def update_ema(self, momentum: Optional[float] = None) -> None:
@@ -226,6 +247,9 @@ class NoemaJEPA(nn.Module):
         use_temporal = is_video and getattr(self.config, "use_temporal_slot_tracking", True)
         use_ema = getattr(self.config, "use_ema_target", True) and hasattr(self, "target_encoder")
 
+        # Shared deterministic initial slot queries for 1-to-1 Student/Teacher index alignment
+        shared_init_slots = self.slot_attention.get_initial_slots(B).detach() if use_ema else None
+
         # 1. Feature extraction & slot discovery (SAVi video mode vs static image mode)
         if use_temporal:
             # Student pass
@@ -236,7 +260,9 @@ class NoemaJEPA(nn.Module):
             if use_ema:
                 with torch.no_grad():
                     target_features = self.target_encoder(images, return_per_frame=True)
-                    target_trajectories, target_slots = self.target_slot_attention.forward_video(target_features)
+                    target_trajectories, target_slots = self.target_slot_attention.forward_video(
+                        target_features, init_slots=shared_init_slots
+                    )
             else:
                 target_trajectories = student_trajectories.detach()
                 target_slots = student_slots.detach()
@@ -249,19 +275,40 @@ class NoemaJEPA(nn.Module):
             if use_ema:
                 with torch.no_grad():
                     target_features = self.target_encoder(images)
-                    target_slots = self.target_slot_attention(target_features)
+                    target_slots = self.target_slot_attention(
+                        target_features, init_slots=shared_init_slots
+                    )
             else:
                 target_slots = student_slots.detach()
 
-        # 2. FSQ Symbolic Quantization on Student slots
+        # 2. FSQ Symbolic Quantization on Student slots (and trajectories in video mode)
         fsq_metrics = {}
-        if getattr(self.config, "use_fsq_quantizer", True) and hasattr(self, "fsq_quantizer"):
-            context_slots, fsq_metrics = self.fsq_quantizer(student_slots)
+        use_fsq = getattr(self.config, "use_fsq_quantizer", True) and hasattr(self, "fsq_quantizer")
+        if use_temporal:
+            if use_fsq:
+                quantized_trajectories, fsq_metrics = self.fsq_quantizer(student_trajectories)
+                context_slots = quantized_trajectories[:, -1]
+            else:
+                quantized_trajectories = student_trajectories
+                context_slots = student_slots
         else:
-            context_slots = student_slots
+            if use_fsq:
+                context_slots, fsq_metrics = self.fsq_quantizer(student_slots)
+            else:
+                context_slots = student_slots
 
-        # 3. ThinkJEPA semantic context projection
-        c_scene = self.think_bridge(think_embeddings, batch_size=B)  # [B, D]
+        # 3. ThinkJEPA semantic context projection (per-frame for 3D video think_embeddings)
+        c_scene_seq: Optional[torch.Tensor] = None
+        if (
+            is_video
+            and isinstance(think_embeddings, torch.Tensor)
+            and think_embeddings.ndim == 3
+            and think_embeddings.numel() > 0
+        ):
+            c_scene_seq = self.think_bridge(think_embeddings, batch_size=B, return_sequence=True)  # [B, T, D]
+            c_scene = c_scene_seq[:, 0]  # [B, D] without future leakage
+        else:
+            c_scene = self.think_bridge(think_embeddings, batch_size=B)  # [B, D]
 
         # 4. Generate C-JEPA Object Mask if not provided
         if mask is None:
@@ -291,7 +338,8 @@ class NoemaJEPA(nn.Module):
         target_flat = target_masked_slots.detach().reshape(-1, self.config.embed_dim)
 
         pred_vicreg_proj = self.vicreg_projector(pred_flat)
-        target_vicreg_proj = self.vicreg_projector(target_flat)
+        with torch.no_grad():
+            target_vicreg_proj = self.vicreg_projector(target_flat).detach()
 
         # 8. ThinkJEPA semantic alignment projection (mean-pooled across all object slots)
         pooled_pred_slots = all_pred_slots.mean(dim=1)  # [B, D]
@@ -314,11 +362,11 @@ class NoemaJEPA(nn.Module):
 
         # 9. Multi-step temporal rollout prediction when in video mode with T > 1
         if use_temporal and images.size(1) > 1:
-            T = images.size(1)
+            temporal_c_scene = c_scene_seq[:, :-1] if c_scene_seq is not None else c_scene
             pred_next_slots = self.predictor.forward_temporal(
-                slots_seq=student_trajectories,
+                slots_seq=quantized_trajectories,
                 actions=actions,
-                c_scene=c_scene,
+                c_scene=temporal_c_scene,
                 modulation_scale=modulation_scale,
             )
             target_next_slots = target_trajectories[:, 1:].detach()
@@ -340,11 +388,12 @@ class NoemaJEPA(nn.Module):
         Ensures compatibility with both 4D [B, C, H, W] and 5D [B, T, C, H, W] outputs.
         """
         if loss_fn is None:
-            if not hasattr(self, "_loss_fn_cache"):
+            device = outputs["pred_masked_slots"].device
+            if not hasattr(self, "_loss_fn_holder"):
                 from noema_jepa.losses.vicreg import NoemaWorldModelLoss
-                device = outputs["pred_masked_slots"].device
-                self._loss_fn_cache = NoemaWorldModelLoss(self.config).to(device)
-            loss_fn = self._loss_fn_cache
+                # Store in a plain list so nn.Module does not register it in state_dict()
+                self._loss_fn_holder = [NoemaWorldModelLoss(self.config).to(device)]
+            loss_fn = self._loss_fn_holder[0].to(device)
         return loss_fn(outputs)
 
     def parameter_breakdown(self, print_table: bool = True) -> Dict[str, int]:
