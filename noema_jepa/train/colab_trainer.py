@@ -173,6 +173,7 @@ class ColabTrainer:
         self.optimizer.zero_grad(set_to_none=True)
 
         actions = None
+        has_think_mask = None
         # Unpack batch safely supporting 'images' or 'image', 'think_embeddings' or 'think_emb', and 'actions'
         if isinstance(batch, dict):
             images = batch.get("images")
@@ -189,6 +190,10 @@ class ColabTrainer:
                 think_embs = think_embs.to(self.device, non_blocking=True)
             else:
                 think_embs = None
+
+            htm = batch.get("has_think_mask")
+            if isinstance(htm, torch.Tensor) and htm.numel() > 0:
+                has_think_mask = htm.to(self.device, non_blocking=True)
 
             acts = batch.get("actions")
             if acts is None:
@@ -223,6 +228,7 @@ class ColabTrainer:
                     think_embeddings=think_embs,
                     actions=actions,
                     modulation_scale=mod_scale,
+                    has_think_mask=has_think_mask,
                 )
                 loss, raw_metrics = self.loss_fn(outputs, return_tensor_metrics=True)
         except Exception as fwd_exc:
@@ -236,6 +242,7 @@ class ColabTrainer:
                         think_embeddings=think_embs,
                         actions=actions,
                         modulation_scale=mod_scale,
+                        has_think_mask=has_think_mask,
                     )
                     loss, raw_metrics = self.loss_fn(outputs, return_tensor_metrics=True)
             else:

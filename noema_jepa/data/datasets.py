@@ -1866,23 +1866,29 @@ def noema_collate_fn(batch: List[Union[Dict[str, Any], Tuple[Any, ...], torch.Te
             images_list.append(img)
         images = torch.stack(images_list, dim=0)
 
-        # Check think embeddings (must be non-empty tensors with matching shapes)
-        think_list = []
-        has_valid_think = True
-        for item in batch:
+        # Check think embeddings per item (preserve partial-cache batches with has_think_mask)
+        valid_thinks: List[Tuple[int, torch.Tensor]] = []
+        for idx, item in enumerate(batch):
             t = item.get("think_embeddings")
             if t is None:
                 t = item.get("think_emb")
             if isinstance(t, torch.Tensor) and t.numel() > 0 and t.dim() > 0:
-                think_list.append(t)
-            else:
-                has_valid_think = False
-                break
+                valid_thinks.append((idx, t))
 
-        if has_valid_think and len(think_list) == len(batch):
-            think_embeddings = torch.stack(think_list, dim=0)
+        if valid_thinks:
+            ref_tensor = valid_thinks[0][1]
+            think_embeddings = torch.zeros(
+                (len(batch), *ref_tensor.shape),
+                dtype=ref_tensor.dtype,
+            )
+            has_think_mask = torch.zeros(len(batch), dtype=torch.bool)
+            for idx, t in valid_thinks:
+                if t.shape == ref_tensor.shape:
+                    think_embeddings[idx] = t.to(dtype=ref_tensor.dtype)
+                    has_think_mask[idx] = True
         else:
             think_embeddings = None
+            has_think_mask = None
 
         sample_ids = [str(item.get("sample_id", item.get("sample_ids", item.get("index", f"sample_{i}")))) for i, item in enumerate(batch)]
         prompts = [str(item.get("vlm_prompt", item.get("vlm_prompts", item.get("prompt", "")))) for i, item in enumerate(batch)]
@@ -1891,6 +1897,7 @@ def noema_collate_fn(batch: List[Union[Dict[str, Any], Tuple[Any, ...], torch.Te
         return {
             "images": images,
             "think_embeddings": think_embeddings,
+            "has_think_mask": has_think_mask,
             "sample_ids": sample_ids,
             "vlm_prompts": prompts,
             "dataset_sources": sources,
