@@ -9,6 +9,7 @@ Decouples:
 4. ThinkJEPA semantic alignment (Cosine / InfoNCE)
 """
 
+import math
 from typing import Dict, Optional, Tuple
 import torch
 import torch.nn as nn
@@ -110,9 +111,11 @@ class SIGRegLoss(nn.Module):
     """
     Spectral Invariance & Log-Determinant Covariance Regularizer (SIGReg).
 
-    Prevents dimensional collapse and variance shrinkage by maximizing the log-determinant
-    of the regularized covariance matrix C = 1/(N-1) Z^T Z + eps*I in float32, while
-    penalizing normalized off-diagonal correlations.
+    Uses a bounded, scale-invariant dual Gram formulation in float32:
+    - Normalizes centered samples to unit L2 norm so the trace of the Gram matrix is <= 1.
+    - Evaluates slogdet(I_m + alpha * M) in O(min(N, D)^3) where m = min(N, D).
+    - By Jensen's inequality, logdet(I_m + alpha * M) <= m * log(1 + alpha / m),
+      yielding a strictly non-negative spectral penalty >= 0.0 that is 0.0 iff isotropic.
     """
 
     def __init__(self, eps: float = 1e-4) -> None:
@@ -126,19 +129,27 @@ class SIGRegLoss(nn.Module):
             zero_t = torch.tensor(0.0, device=z.device, dtype=torch.float32)
             return zero_t, zero_t
 
-        z_centered = z_f32 - z_f32.mean(dim=0, keepdim=True)
-        cov = (z_centered.T @ z_centered) / max(N - 1, 1)
-        cov_reg = cov + self.eps * torch.eye(D, device=z.device, dtype=torch.float32)
+        z_c = z_f32 - z_f32.mean(dim=0, keepdim=True)
+        z_u = F.normalize(z_c, p=2, dim=-1, eps=1e-6)
 
-        # Log determinant maximization: slogdet(C)
-        sign, logdet = torch.linalg.slogdet(cov_reg)
-        spectral_penalty = - (logdet / D)
+        if N <= D:
+            M = (z_u @ z_u.T) / float(N)
+        else:
+            M = (z_u.T @ z_u) / float(N)
+        m = M.size(0)
 
-        # Off-diagonal decorrelation
-        diag = torch.diagonal(cov_reg)
+        alpha = float(m) / max(self.eps, 0.05)
+        eye_m = torch.eye(m, device=z.device, dtype=torch.float32)
+        _, logdet = torch.linalg.slogdet(eye_m + alpha * M)
+        max_logdet = float(m) * math.log(1.0 + alpha / float(m))
+        spectral_penalty = ((max_logdet - logdet) / float(m)).clamp(min=0.0)
+
+        # Scale-invariant off-diagonal decorrelation over normalized correlation matrix
+        cov_d = (z_u.T @ z_u) / float(N) + 1e-4 * torch.eye(D, device=z.device, dtype=torch.float32)
+        diag = torch.diagonal(cov_d)
         norm_factor = torch.sqrt(diag.unsqueeze(1) * diag.unsqueeze(0) + 1e-8)
-        corr = cov_reg / norm_factor
-        decorr_penalty = off_diagonal(corr).pow(2).mean()
+        corr = cov_d / norm_factor
+        decorr_penalty = off_diagonal(corr).pow(2).mean().clamp(min=0.0)
 
         total = spectral_penalty + decorr_penalty
         return total, spectral_penalty
@@ -247,6 +258,17 @@ class NoemaWorldModelLoss(nn.Module):
         mean_intra_std = intra_std.mean()
         intra_scene_loss = torch.mean(F.relu(self.min_intra_std - intra_std))
 
+        # 5.5 Raw student slot dispersion metrics (prior to projector/pos-embed)
+        raw_slot_metrics: Dict[str, float] = {}
+        if "student_slots" in outputs:
+            raw_slots_f32 = outputs["student_slots"].detach().float()
+            raw_intra_var = raw_slots_f32.var(dim=1, unbiased=False) + 1e-4
+            raw_intra_std = torch.sqrt(raw_intra_var).mean()
+            raw_batch_flat = raw_slots_f32.reshape(-1, raw_slots_f32.size(-1))
+            raw_batch_std = torch.sqrt(raw_batch_flat.var(dim=0, unbiased=False) + 1e-4).mean()
+            raw_slot_metrics["metric_raw_slot_intra_std"] = raw_intra_std.item()
+            raw_slot_metrics["metric_raw_slot_batch_std"] = raw_batch_std.item()
+
         # 6. ThinkJEPA semantic alignment auxiliary loss (Cosine similarity)
         cos_sim = F.cosine_similarity(pred_think_proj, c_scene.detach(), dim=-1)
         think_aux_loss = torch.mean(1.0 - cos_sim)
@@ -281,6 +303,7 @@ class NoemaWorldModelLoss(nn.Module):
             "active_think_loss_weight": self.think_loss_weight,
             **vicreg_metrics,
             **sigreg_metrics,
+            **raw_slot_metrics,
         }
 
         if "fsq_perplexity" in outputs:
