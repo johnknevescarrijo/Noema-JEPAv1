@@ -7,7 +7,7 @@ and FiLM overshadowing in contextually modulated JEPA architectures.
 
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
@@ -176,3 +176,32 @@ class VarianceWatchdog:
             "current_modulation_scale": self.current_modulation_scale,
             "current_think_weight": self.current_think_weight,
         }
+
+    def state_dict(self) -> Dict[str, Any]:
+        """Serializes watchdog state for full checkpoint resumption."""
+        return {
+            "current_modulation_scale": float(self.current_modulation_scale),
+            "current_think_weight": float(self.current_think_weight),
+            "collapse_warnings_total": int(self.collapse_warnings_total),
+            "collapse_streak": int(getattr(self, "collapse_streak", self.collapse_warnings_total)),
+            "step_count": int(self.step_count),
+        }
+
+    def load_state_dict(
+        self,
+        state: Dict[str, Any],
+        loss_fn: Optional[nn.Module] = None,
+    ) -> None:
+        """Restores watchdog state and optionally syncs loss_fn think weight."""
+        if "current_modulation_scale" in state:
+            self.current_modulation_scale = float(state["current_modulation_scale"])
+        if "current_think_weight" in state:
+            self.current_think_weight = float(state["current_think_weight"])
+        if "collapse_warnings_total" in state:
+            self.collapse_warnings_total = int(state["collapse_warnings_total"])
+        if "collapse_streak" in state:
+            self.collapse_streak = int(state["collapse_streak"])
+        if "step_count" in state:
+            self.step_count = int(state["step_count"])
+        if loss_fn is not None and hasattr(loss_fn, "update_think_loss_weight"):
+            loss_fn.update_think_loss_weight(self.current_think_weight)
