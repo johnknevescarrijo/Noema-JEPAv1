@@ -10,7 +10,7 @@ Provides:
 import os
 import hashlib
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 import torch
 import torch.nn as nn
 
@@ -90,16 +90,35 @@ class MockThinkExtractor:
     def __init__(self, vlm_dim: int = 1536) -> None:
         self.vlm_dim = vlm_dim
 
-    def extract_text(self, texts: List[str]) -> torch.Tensor:
-        """Generates deterministic pseudo-semantic embeddings based on text hashes."""
+    def extract_text(
+        self,
+        texts: List[str],
+        images: Optional[List[Any]] = None,
+    ) -> torch.Tensor:
+        """Generates deterministic pseudo-semantic embeddings based on text (and optional image) hashes."""
         batch = []
-        for text in texts:
-            h = int(hashlib.sha256(text.encode("utf-8")).hexdigest(), 16)
+        for idx, text in enumerate(texts):
+            key = text
+            if images is not None and idx < len(images) and images[idx] is not None:
+                img = images[idx]
+                if isinstance(img, torch.Tensor):
+                    key = f"{text}::img_shape={tuple(img.shape)}_sum={float(img.detach().float().sum().item()):.4f}"
+                else:
+                    key = f"{text}::img={repr(img)}"
+            h = int(hashlib.sha256(key.encode("utf-8")).hexdigest(), 16)
             g = torch.Generator().manual_seed(h % (2**31))
             emb = torch.randn(self.vlm_dim, generator=g)
             emb = emb / emb.norm()
             batch.append(emb)
         return torch.stack(batch, dim=0)
+
+    def extract_multimodal(
+        self,
+        prompts: List[str],
+        images: Optional[List[Any]] = None,
+    ) -> torch.Tensor:
+        """Multimodal alias for deterministic mock extraction."""
+        return self.extract_text(prompts, images=images)
 
 
 class VLLMThinkExtractor:
@@ -139,19 +158,68 @@ class VLLMThinkExtractor:
                 self.mock_engine = MockThinkExtractor(vlm_dim=self.vlm_dim)
                 self.llm = None
 
+    def extract_multimodal(
+        self,
+        prompts: List[str],
+        images: Optional[List[Any]] = None,
+    ) -> torch.Tensor:
+        """
+        Extracts embeddings for prompts (and optional images) using vLLM or MockThinkExtractor.
+        Raises RuntimeError if vLLM fails to return a valid embedding (never fabricates random vectors).
+        """
+        if images is not None and len(images) != len(prompts):
+            raise ValueError(
+                f"Length mismatch: got {len(prompts)} prompts and {len(images)} images."
+            )
+
+        if self.is_mock or self.llm is None:
+            return self.mock_engine.extract_text(prompts, images=images)
+
+        if images is not None:
+            vllm_inputs: List[Any] = [
+                {"prompt": p, "multi_modal_data": {"image": img}}
+                for p, img in zip(prompts, images)
+            ]
+        else:
+            vllm_inputs = prompts
+
+        outputs = self.llm.encode(vllm_inputs)
+        new_embs_list = []
+        for idx, out in enumerate(outputs):
+            if (
+                hasattr(out, "outputs")
+                and hasattr(out.outputs, "embedding")
+                and out.outputs.embedding is not None
+            ):
+                tensor = torch.tensor(out.outputs.embedding, dtype=torch.float32)
+                new_embs_list.append(tensor)
+            else:
+                raise RuntimeError(
+                    f"vLLM encode() did not return an embedding for item {idx}. "
+                    "Refusing to poison DiskEmbeddingCache with random noise."
+                )
+        return torch.stack(new_embs_list, dim=0)
+
     def extract_and_cache(
         self,
         sample_ids: List[str],
         prompts: List[str],
+        images: Optional[List[Any]] = None,
         use_cache: bool = True,
     ) -> torch.Tensor:
         """
-        Extracts embeddings for a batch of reasoning prompts and caches them.
+        Extracts embeddings for a batch of reasoning prompts (and optional images) and caches them.
         Checks cache first if `use_cache=True`.
         """
+        if images is not None and len(images) != len(sample_ids):
+            raise ValueError(
+                f"Length mismatch: got {len(sample_ids)} sample_ids and {len(images)} images."
+            )
+
         results: List[Optional[torch.Tensor]] = [None] * len(sample_ids)
         missing_indices: List[int] = []
         missing_prompts: List[str] = []
+        missing_images: Optional[List[Any]] = [] if images is not None else None
 
         if use_cache:
             for idx, sid in enumerate(sample_ids):
@@ -160,29 +228,18 @@ class VLLMThinkExtractor:
                 else:
                     missing_indices.append(idx)
                     missing_prompts.append(prompts[idx])
+                    if missing_images is not None and images is not None:
+                        missing_images.append(images[idx])
         else:
             missing_indices = list(range(len(sample_ids)))
-            missing_prompts = prompts
+            missing_prompts = list(prompts)
+            missing_images = list(images) if images is not None else None
 
         # If any prompts need extraction
         if missing_prompts:
-            if self.is_mock or self.llm is None:
-                new_embs = self.mock_engine.extract_text(missing_prompts)
-            else:
-                # Real vLLM extraction
-                # For models with embed task or short reasoning tokens pooling
-                outputs = self.llm.encode(missing_prompts)
-                new_embs_list = []
-                for out in outputs:
-                    # Extracts embedding tensor or pools hidden states
-                    if hasattr(out, "outputs") and hasattr(out.outputs, "embedding"):
-                        tensor = torch.tensor(out.outputs.embedding, dtype=torch.float32)
-                    else:
-                        tensor = torch.randn(self.vlm_dim, dtype=torch.float32)
-                    new_embs_list.append(tensor)
-                new_embs = torch.stack(new_embs_list, dim=0)
+            new_embs = self.extract_multimodal(missing_prompts, images=missing_images)
 
-            # Store in cache and results array
+            # Store in cache and results array only after successful extraction
             for i, global_idx in enumerate(missing_indices):
                 emb = new_embs[i]
                 self.cache.save(sample_ids[global_idx], emb)

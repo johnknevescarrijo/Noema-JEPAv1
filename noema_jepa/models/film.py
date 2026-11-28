@@ -63,6 +63,7 @@ class ZeroInitResidualFiLM(nn.Module):
         h: torch.Tensor,
         c_scene: Optional[torch.Tensor] = None,
         modulation_scale: float = 1.0,
+        apply_cond_dropout: bool = True,
     ) -> torch.Tensor:
         """
         Args:
@@ -70,6 +71,8 @@ class ZeroInitResidualFiLM(nn.Module):
             c_scene: Scene context vector [B, cond_dim] from ThinkJEPA Bridge.
                      If None, FiLM acts as identity + LayerNorm.
             modulation_scale: External scalar multiplier from VarianceWatchdog (0.0 to 1.0).
+            apply_cond_dropout: Whether to apply CFG conditioning dropout here.
+                Set to False when the parent predictor applies batch-level CFG dropout once.
 
         Returns:
             Modulated hidden states [B, N, D].
@@ -80,10 +83,15 @@ class ZeroInitResidualFiLM(nn.Module):
             return h_norm
 
         # Classifier-Free Guidance style conditioning dropout during training
-        if self.training and self.cond_dropout > 0.0:
+        if apply_cond_dropout and self.training and self.cond_dropout > 0.0:
             # Drop entire context vector for random samples in batch
             drop_mask = torch.bernoulli(
-                torch.full((c_scene.size(0), 1), 1.0 - self.cond_dropout, device=c_scene.device)
+                torch.full(
+                    (c_scene.size(0), 1),
+                    1.0 - self.cond_dropout,
+                    device=c_scene.device,
+                    dtype=c_scene.dtype,
+                )
             )
             c_scene = c_scene * drop_mask
 

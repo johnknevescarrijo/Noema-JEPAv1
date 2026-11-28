@@ -10,7 +10,7 @@ Decouples:
 """
 
 import math
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -23,6 +23,11 @@ def off_diagonal(x: torch.Tensor) -> torch.Tensor:
     n, m = x.shape
     assert n == m, "Matrix must be square"
     return x.flatten()[:-1].view(n - 1, n + 1)[:, 1:].flatten()
+
+
+def _to_metric(val: torch.Tensor, return_tensor_metrics: bool):
+    """Return detached tensor on-device or Python float depending on sync preference."""
+    return val.detach() if return_tensor_metrics else val.item()
 
 
 class VICRegLoss(nn.Module):
@@ -51,7 +56,8 @@ class VICRegLoss(nn.Module):
         self,
         z_pred: torch.Tensor,
         z_target: torch.Tensor,
-    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        return_tensor_metrics: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """
         Args:
             z_pred: Projected latents from predicted slots [N_samples, D].
@@ -97,11 +103,11 @@ class VICRegLoss(nn.Module):
         )
 
         metrics = {
-            "vicreg_sim_loss": sim_loss.item(),
-            "vicreg_var_loss": var_loss.item(),
-            "vicreg_cov_loss": cov_loss.item(),
-            "vicreg_std_pred": std_pred.mean().item(),
-            "vicreg_std_target": std_target.mean().item(),
+            "vicreg_sim_loss": _to_metric(sim_loss, return_tensor_metrics),
+            "vicreg_var_loss": _to_metric(var_loss, return_tensor_metrics),
+            "vicreg_cov_loss": _to_metric(cov_loss, return_tensor_metrics),
+            "vicreg_std_pred": _to_metric(std_pred.mean(), return_tensor_metrics),
+            "vicreg_std_target": _to_metric(std_target.mean(), return_tensor_metrics),
         }
 
         return total_vicreg, metrics
@@ -155,14 +161,17 @@ class SIGRegLoss(nn.Module):
         return total, spectral_penalty
 
     def forward(
-        self, z_pred: torch.Tensor, z_target: torch.Tensor
-    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        self,
+        z_pred: torch.Tensor,
+        z_target: torch.Tensor,
+        return_tensor_metrics: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         loss_p, spec_p = self._compute_single(z_pred)
         loss_t, spec_t = self._compute_single(z_target)
         sigreg_total = (loss_p + loss_t) / 2.0
         metrics = {
-            "sigreg_loss": sigreg_total.item(),
-            "sigreg_spectral_penalty": ((spec_p + spec_t) / 2.0).item(),
+            "sigreg_loss": _to_metric(sigreg_total, return_tensor_metrics),
+            "sigreg_spectral_penalty": _to_metric((spec_p + spec_t) / 2.0, return_tensor_metrics),
         }
         return sigreg_total, metrics
 
@@ -200,12 +209,17 @@ class NoemaWorldModelLoss(nn.Module):
         self.use_sigreg_loss = getattr(cfg, "use_sigreg_loss", True)
         self.lambda_sigreg = getattr(cfg, "lambda_sigreg", 0.1)
         self.temporal_loss_weight = getattr(cfg, "temporal_loss_weight", 1.0)
+        self.rollout_discount = getattr(cfg, "rollout_discount", 0.8)
 
     def update_think_loss_weight(self, new_weight: float) -> None:
         """Allows VarianceWatchdog to dynamically adapt ThinkJEPA influence."""
         self.think_loss_weight = float(new_weight)
 
-    def forward(self, outputs: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, Dict[str, float]]:
+    def forward(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        return_tensor_metrics: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """
         Calculates all loss components from NoemaJEPA forward pass outputs.
 
@@ -230,25 +244,45 @@ class NoemaWorldModelLoss(nn.Module):
         pred_loss = l1_loss + (1.0 - cos_sim_slots)
 
         # 2. VICReg loss
-        vicreg_total, vicreg_metrics = self.vicreg(pred_vicreg, target_vicreg)
+        vicreg_total, vicreg_metrics = self.vicreg(
+            pred_vicreg, target_vicreg, return_tensor_metrics=return_tensor_metrics
+        )
 
         # 3. SIGReg Spectral Invariance & Log-Det Regularization
         if self.use_sigreg_loss:
-            sigreg_total, sigreg_metrics = self.sigreg(pred_vicreg, target_vicreg)
+            sigreg_total, sigreg_metrics = self.sigreg(
+                pred_vicreg, target_vicreg, return_tensor_metrics=return_tensor_metrics
+            )
         else:
             sigreg_total = torch.tensor(0.0, device=pred_masked.device)
             sigreg_metrics = {"sigreg_loss": 0.0}
 
         # 4. Multi-Step Temporal Rollout Prediction Loss (SAVi-style video tracking)
         loss_temporal = torch.tensor(0.0, device=pred_masked.device)
-        temporal_cos_sim_val = 1.0
+        temporal_cos_sim_t: Any = 1.0
         if "pred_next_slots" in outputs and "target_next_slots" in outputs:
             pred_next = outputs["pred_next_slots"]
             target_next = outputs["target_next_slots"]
             temp_l1 = F.smooth_l1_loss(pred_next, target_next.detach())
             temp_cos = F.cosine_similarity(pred_next, target_next.detach(), dim=-1).mean()
             loss_temporal = temp_l1 + (1.0 - temp_cos)
-            temporal_cos_sim_val = temp_cos.item()
+            temporal_cos_sim_t = _to_metric(temp_cos, return_tensor_metrics)
+
+        if "pred_rollout_slots" in outputs and "target_rollout_slots" in outputs:
+            pred_rollout = outputs["pred_rollout_slots"]      # [B, H, S, D]
+            target_rollout = outputs["target_rollout_slots"].detach()
+            H = pred_rollout.size(1)
+            if H > 0:
+                discounts = torch.tensor(
+                    [self.rollout_discount ** h for h in range(H)],
+                    device=pred_rollout.device,
+                    dtype=pred_rollout.dtype,
+                )
+                discounts = discounts / discounts.sum()
+                step_l1 = F.smooth_l1_loss(pred_rollout, target_rollout, reduction="none").mean(dim=(0, 2, 3))
+                step_cos = F.cosine_similarity(pred_rollout, target_rollout, dim=-1).mean(dim=(0, 2))
+                rollout_loss = torch.sum(discounts * (step_l1 + (1.0 - step_cos)))
+                loss_temporal = loss_temporal + rollout_loss
 
         # 5. Intra-scene variance penalty
         # Protects against FiLM flattening all object slots within a scene to the same representation
@@ -259,15 +293,15 @@ class NoemaWorldModelLoss(nn.Module):
         intra_scene_loss = torch.mean(F.relu(self.min_intra_std - intra_std))
 
         # 5.5 Raw student slot dispersion metrics (prior to projector/pos-embed)
-        raw_slot_metrics: Dict[str, float] = {}
+        raw_slot_metrics: Dict[str, Any] = {}
         if "student_slots" in outputs:
             raw_slots_f32 = outputs["student_slots"].detach().float()
             raw_intra_var = raw_slots_f32.var(dim=1, unbiased=False) + 1e-4
             raw_intra_std = torch.sqrt(raw_intra_var).mean()
             raw_batch_flat = raw_slots_f32.reshape(-1, raw_slots_f32.size(-1))
             raw_batch_std = torch.sqrt(raw_batch_flat.var(dim=0, unbiased=False) + 1e-4).mean()
-            raw_slot_metrics["metric_raw_slot_intra_std"] = raw_intra_std.item()
-            raw_slot_metrics["metric_raw_slot_batch_std"] = raw_batch_std.item()
+            raw_slot_metrics["metric_raw_slot_intra_std"] = _to_metric(raw_intra_std, return_tensor_metrics)
+            raw_slot_metrics["metric_raw_slot_batch_std"] = _to_metric(raw_batch_std, return_tensor_metrics)
 
         # 6. ThinkJEPA semantic alignment auxiliary loss (Cosine similarity)
         cos_sim = F.cosine_similarity(pred_think_proj, c_scene.detach(), dim=-1)
@@ -283,23 +317,23 @@ class NoemaWorldModelLoss(nn.Module):
             + self.think_loss_weight * think_aux_loss
         )
 
-        metrics = {
-            "loss_total": total_loss.item(),
-            "loss": total_loss.item(),
-            "loss_pred": pred_loss.item(),
-            "pred_loss": pred_loss.item(),
-            "loss_smooth_l1": l1_loss.item(),
-            "cosine_sim_pred_target": cos_sim_slots.item(),
-            "pred_cosine_sim": cos_sim_slots.item(),
-            "loss_vicreg": vicreg_total.item(),
-            "vicreg_loss": vicreg_total.item(),
-            "loss_sigreg": sigreg_total.item() if isinstance(sigreg_total, torch.Tensor) else float(sigreg_total),
-            "loss_temporal": loss_temporal.item(),
-            "temporal_cos_sim": temporal_cos_sim_val,
-            "loss_intra_scene": intra_scene_loss.item(),
-            "loss_think_aux": think_aux_loss.item(),
-            "metric_intra_scene_std": mean_intra_std.item(),
-            "intra_std": mean_intra_std.item(),
+        metrics: Dict[str, Any] = {
+            "loss_total": _to_metric(total_loss, return_tensor_metrics),
+            "loss": _to_metric(total_loss, return_tensor_metrics),
+            "loss_pred": _to_metric(pred_loss, return_tensor_metrics),
+            "pred_loss": _to_metric(pred_loss, return_tensor_metrics),
+            "loss_smooth_l1": _to_metric(l1_loss, return_tensor_metrics),
+            "cosine_sim_pred_target": _to_metric(cos_sim_slots, return_tensor_metrics),
+            "pred_cosine_sim": _to_metric(cos_sim_slots, return_tensor_metrics),
+            "loss_vicreg": _to_metric(vicreg_total, return_tensor_metrics),
+            "vicreg_loss": _to_metric(vicreg_total, return_tensor_metrics),
+            "loss_sigreg": _to_metric(sigreg_total, return_tensor_metrics) if isinstance(sigreg_total, torch.Tensor) else float(sigreg_total),
+            "loss_temporal": _to_metric(loss_temporal, return_tensor_metrics),
+            "temporal_cos_sim": temporal_cos_sim_t,
+            "loss_intra_scene": _to_metric(intra_scene_loss, return_tensor_metrics),
+            "loss_think_aux": _to_metric(think_aux_loss, return_tensor_metrics),
+            "metric_intra_scene_std": _to_metric(mean_intra_std, return_tensor_metrics),
+            "intra_std": _to_metric(mean_intra_std, return_tensor_metrics),
             "active_think_loss_weight": self.think_loss_weight,
             **vicreg_metrics,
             **sigreg_metrics,
@@ -308,16 +342,26 @@ class NoemaWorldModelLoss(nn.Module):
 
         if "fsq_perplexity" in outputs:
             val = outputs["fsq_perplexity"]
-            metrics["fsq_perplexity"] = val.item() if isinstance(val, torch.Tensor) else float(val)
+            if return_tensor_metrics:
+                metrics["fsq_perplexity"] = val.detach() if isinstance(val, torch.Tensor) else float(val)
+            else:
+                metrics["fsq_perplexity"] = val.item() if isinstance(val, torch.Tensor) else float(val)
         if "fsq_codebook_usage" in outputs:
             val = outputs["fsq_codebook_usage"]
-            metrics["fsq_codebook_usage"] = val.item() if isinstance(val, torch.Tensor) else float(val)
+            if return_tensor_metrics:
+                metrics["fsq_codebook_usage"] = val.detach() if isinstance(val, torch.Tensor) else float(val)
+            else:
+                metrics["fsq_codebook_usage"] = val.item() if isinstance(val, torch.Tensor) else float(val)
 
         return total_loss, metrics
 
-    def compute_loss(self, outputs: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, Dict[str, float]]:
+    def compute_loss(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        return_tensor_metrics: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """Alias for forward pass to satisfy explicit compute_loss calls."""
-        return self.forward(outputs)
+        return self.forward(outputs, return_tensor_metrics=return_tensor_metrics)
 
 
 def compute_loss(

@@ -173,6 +173,7 @@ class ColabTrainer:
         self.optimizer.zero_grad(set_to_none=True)
 
         actions = None
+        has_think_mask = None
         # Unpack batch safely supporting 'images' or 'image', 'think_embeddings' or 'think_emb', and 'actions'
         if isinstance(batch, dict):
             images = batch.get("images")
@@ -189,6 +190,10 @@ class ColabTrainer:
                 think_embs = think_embs.to(self.device, non_blocking=True)
             else:
                 think_embs = None
+
+            htm = batch.get("has_think_mask")
+            if isinstance(htm, torch.Tensor) and htm.numel() > 0:
+                has_think_mask = htm.to(self.device, non_blocking=True)
 
             acts = batch.get("actions")
             if acts is None:
@@ -223,8 +228,9 @@ class ColabTrainer:
                     think_embeddings=think_embs,
                     actions=actions,
                     modulation_scale=mod_scale,
+                    has_think_mask=has_think_mask,
                 )
-                loss, metrics = self.loss_fn(outputs)
+                loss, raw_metrics = self.loss_fn(outputs, return_tensor_metrics=True)
         except Exception as fwd_exc:
             if self.is_compiled:
                 print(f"[ColabTrainer Warning] Compiled forward pass encountered error ({fwd_exc}). Falling back to eager execution.")
@@ -236,13 +242,20 @@ class ColabTrainer:
                         think_embeddings=think_embs,
                         actions=actions,
                         modulation_scale=mod_scale,
+                        has_think_mask=has_think_mask,
                     )
-                    loss, metrics = self.loss_fn(outputs)
+                    loss, raw_metrics = self.loss_fn(outputs, return_tensor_metrics=True)
             else:
                 raise fwd_exc
 
         # Scaled backward pass
         self.scaler.scale(loss).backward()
+
+        # Materialize scalar metrics only AFTER backward() to avoid pre-backward CPU-GPU syncs
+        metrics = {
+            k: float(v.item()) if isinstance(v, torch.Tensor) else float(v)
+            for k, v in raw_metrics.items()
+        }
 
         if self.config.grad_clip_norm > 0:
             self.scaler.unscale_(self.optimizer)
@@ -381,22 +394,31 @@ class ColabTrainer:
         }
 
     def save_checkpoint(self, path: Union[str, Path]) -> None:
-        """Saves model weights, optimizer, and watchdog state."""
+        """Saves model weights, optimizer, scheduler, scaler, watchdog, and RNG state."""
         import dataclasses
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         raw_model = getattr(self.model, "_orig_mod", self.model)
+        rng_state = {
+            "torch_cpu": torch.get_rng_state(),
+            "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        }
         torch.save({
             "step": self.global_step,
+            "total_steps": self.total_steps,
             "model_state": raw_model.state_dict(),
             "optimizer_state": self.optimizer.state_dict(),
+            "scheduler_state": self.scheduler.state_dict() if self.scheduler is not None else None,
+            "scaler_state": self.scaler.state_dict() if self.scaler is not None else None,
+            "watchdog_state": self.watchdog.state_dict(),
             "watchdog_summary": self.watchdog.get_summary(),
+            "rng_state": rng_state,
             "config_dict": dataclasses.asdict(self.config) if dataclasses.is_dataclass(self.config) else None,
         }, str(path))
         print(f"[ColabTrainer] Checkpoint saved at {path}")
 
     def load_checkpoint(self, path: Union[str, Path]) -> None:
-        """Loads checkpoint into model and optimizer."""
+        """Loads full training state into model, optimizer, scheduler, scaler, watchdog, and RNG."""
         try:
             checkpoint = torch.load(str(path), map_location=self.device, weights_only=False)
         except TypeError:
@@ -408,5 +430,19 @@ class ColabTrainer:
                 self.optimizer.load_state_dict(checkpoint["optimizer_state"])
             except Exception as opt_err:
                 print(f"[ColabTrainer Warning] Optimizer state loading skipped: {opt_err}")
+        if checkpoint.get("scheduler_state") is not None and self.scheduler is not None:
+            self.scheduler.load_state_dict(checkpoint["scheduler_state"])
+        if checkpoint.get("scaler_state") is not None and self.scaler is not None:
+            self.scaler.load_state_dict(checkpoint["scaler_state"])
+        if checkpoint.get("watchdog_state") is not None:
+            self.watchdog.load_state_dict(checkpoint["watchdog_state"], loss_fn=self.loss_fn)
+        if "total_steps" in checkpoint and checkpoint["total_steps"] is not None:
+            self.total_steps = max(1, int(checkpoint["total_steps"]))
+        rng_state = checkpoint.get("rng_state")
+        if isinstance(rng_state, dict):
+            if rng_state.get("torch_cpu") is not None:
+                torch.set_rng_state(rng_state["torch_cpu"].cpu())
+            if rng_state.get("torch_cuda") is not None and torch.cuda.is_available():
+                torch.cuda.set_rng_state_all([s.cpu() for s in rng_state["torch_cuda"]])
         self.global_step = checkpoint.get("step", 0)
         print(f"[ColabTrainer] Checkpoint loaded from {path} (resuming at step {self.global_step})")

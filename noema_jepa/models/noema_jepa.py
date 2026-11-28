@@ -37,6 +37,7 @@ class ThinkJEPABridge(nn.Module):
         think_embeddings: Optional[torch.Tensor] = None,
         batch_size: int = 1,
         return_sequence: bool = False,
+        has_think_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -44,6 +45,8 @@ class ThinkJEPABridge(nn.Module):
             batch_size: Used if think_embeddings is None to generate matching batch dimension.
             return_sequence: If True and think_embeddings is 3D [B, T, vlm_dim], returns [B, T, embed_dim]
                              projected per-frame without temporal pooling (zero future leakage).
+            has_think_mask: Optional boolean tensor [B] indicating which batch items have valid
+                            cached VLM embeddings; False items use learnable fallback_context.
 
         Returns:
             Projected scene context vector c_scene of shape [B, embed_dim] (or [B, T, embed_dim]).
@@ -62,11 +65,20 @@ class ThinkJEPABridge(nn.Module):
             # Handle 3D tensor [B, T, vlm_dim]
             elif emb.ndim == 3:
                 if return_sequence:
+                    if has_think_mask is not None:
+                        mask_b = has_think_mask.to(device=emb.device, dtype=torch.bool).view(-1, 1, 1)
+                        fb = self.fallback_context.to(device=emb.device, dtype=emb.dtype).unsqueeze(1).expand(emb.size(0), emb.size(1), -1)
+                        emb = torch.where(mask_b, emb, fb)
                     return self.projector(emb)  # [B, T, embed_dim] per-frame projection
                 emb = emb[:, 0]  # t=0 only to prevent future leakage
             # Handle flattened temporal batch [B*T, vlm_dim] when batch_size B is provided
             elif emb.ndim == 2 and batch_size > 0 and emb.size(0) != batch_size and (emb.size(0) % batch_size == 0):
                 emb = emb.view(batch_size, -1, self.vlm_dim)[:, 0]
+
+            if has_think_mask is not None:
+                mask_b = has_think_mask.to(device=emb.device, dtype=torch.bool).view(-1, 1)
+                fb = self.fallback_context.to(device=emb.device, dtype=emb.dtype).expand(emb.size(0), -1)
+                emb = torch.where(mask_b, emb, fb)
 
         return self.projector(emb)
 
@@ -222,6 +234,7 @@ class NoemaJEPA(nn.Module):
         mask: Optional[torch.Tensor] = None,
         modulation_scale: float = 1.0,
         actions: Optional[torch.Tensor] = None,
+        has_think_mask: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> Dict[str, torch.Tensor]:
         """
@@ -305,10 +318,19 @@ class NoemaJEPA(nn.Module):
             and think_embeddings.ndim == 3
             and think_embeddings.numel() > 0
         ):
-            c_scene_seq = self.think_bridge(think_embeddings, batch_size=B, return_sequence=True)  # [B, T, D]
+            c_scene_seq = self.think_bridge(
+                think_embeddings,
+                batch_size=B,
+                return_sequence=True,
+                has_think_mask=has_think_mask,
+            )  # [B, T, D]
             c_scene = c_scene_seq[:, 0]  # [B, D] without future leakage
         else:
-            c_scene = self.think_bridge(think_embeddings, batch_size=B)  # [B, D]
+            c_scene = self.think_bridge(
+                think_embeddings,
+                batch_size=B,
+                has_think_mask=has_think_mask,
+            )  # [B, D]
 
         # 4. Generate C-JEPA Object Mask if not provided
         if mask is None:
@@ -331,6 +353,7 @@ class NoemaJEPA(nn.Module):
             c_scene=c_scene,
             action=pred_action,
             modulation_scale=modulation_scale,
+            num_masked=num_masked,
         )
 
         # 7. VICReg projections (computed over masked slots)
@@ -376,6 +399,21 @@ class NoemaJEPA(nn.Module):
             outputs["target_next_slots"] = target_next_slots
             outputs["slot_trajectories"] = student_trajectories
             outputs["target_slot_trajectories"] = target_trajectories
+
+            rollout_steps = int(getattr(self.config, "temporal_rollout_steps", 1))
+            if rollout_steps > 1 and images.size(1) > 2:
+                horizon = min(rollout_steps, images.size(1) - 1)
+                rollout_c = c_scene_seq[:, :horizon] if c_scene_seq is not None else c_scene
+                rollout_act = actions[:, :horizon] if (actions is not None and actions.ndim == 3) else actions
+                pred_rollout_slots = self.predictor.rollout_autoregressive(
+                    init_slots=quantized_trajectories[:, 0],
+                    num_steps=horizon,
+                    actions=rollout_act,
+                    c_scene=rollout_c,
+                    modulation_scale=modulation_scale,
+                )
+                outputs["pred_rollout_slots"] = pred_rollout_slots
+                outputs["target_rollout_slots"] = target_trajectories[:, 1 : 1 + horizon].detach()
 
         return outputs
 

@@ -17,16 +17,16 @@
 
 ## 🌟 Executive Summary & Research Motivation
 
-The dominant paradigm in computer vision and generative world models heavily relies on pixel-space diffusion or autoregressive tokenization (e.g., Video VQ-VAEs). While aesthetically realistic, predicting high-frequency pixels consumes immenif compute simulating micro-texture noiif and stochastic background variations, rather than learning **underlying physical causality, relational mechanics, and discrete object permanence**.
+The dominant paradigm in computer vision and generative world models heavily relies on pixel-space diffusion or autoregressive tokenization (e.g., Video VQ-VAEs). While aesthetically realistic, predicting high-frequency pixels consumes immense compute simulating micro-texture noise and stochastic background variations, rather than learning **underlying physical causality, relational mechanics, and discrete object permanence**.
 
-**Noema-JEPA v2** addresses theif limitations via an advanced **Joint Embedding Predictive Architecture (JEPA)** formulated around object slots, temporal recurrence, and high-level reasoning conditioning:
+**Noema-JEPA v2** addresses these limitations via an advanced **Joint Embedding Predictive Architecture (JEPA)** formulated around object slots, temporal recurrence, and high-level reasoning conditioning:
 
 1. **Object-Centric Representation (SAVi Recurrent Slot Attention):** Discovers discrete physical entities from spatial patches and recurrently propagates object identities across time steps $t \to t+1$ via transition networks, preserving persistent object permanence.
 2. **Stable Target Generation (EMA Polyak Teacher):** Eliminates representational drift and non-stationary targets by predicting into an Exponential Moving Average (EMA) teacher network ($\tau \in [0.996, 1.0]$), with target parameters frozen (`requires_grad=False`).
 3. **Symbolic Discrete Quantization (FSQ Bottleneck):** Embeds continuous slots into a finite discrete symbolic codebook ($8 \times 5 \times 5 \times 5 = 1.000$ codes) via Finite Scalar Quantization with Straight-Through Estimators (STE), completely immune to vector quantization (VQ) codebook collapse.
 4. **Action-Conditioned Relational World Model:** Supports interactive physical simulation by conditioning relational Transformer predictor blocks on external continuous action vectors $a_t \in \mathbb{R}^{d_a}$ for multi-step temporal rollouts $\hat{S}_{t+1} = f_\theta(S_t, a_t, c_{\text{scene}})$.
 5. **Reasoning-Guided FiLM Modulation (ThinkJEPA Bridge):** Injects semantic scene guidance extracted from frozen Vision-Language Models (e.g., Qwen2-VL, InternVL2 via vLLM PagedAttention) using slot-adaptive residual FiLM gates.
-6. **Anti-Collapif Mathematical Armor (LayerNorm VICReg + SIGReg + Watchdog):** Replaces legacy BatchNorm with LayerNorm in projectors, maximizing spectral log-determinants $\log\det(C + \epsilon I)$ via SIGReg to eliminate variance shrinkage and dimensional collapse.
+6. **Anti-Collapse Mathematical Armor (LayerNorm VICReg + SIGReg + Watchdog):** Replaces legacy BatchNorm with LayerNorm in projectors, maximizing spectral log-determinants $\log\det(C + \epsilon I)$ via SIGReg to eliminate variance shrinkage and dimensional collapse.
 7. **Calibrated ~15.26M Parameter Budget:** Strictly calibrated at **15,258,538 trainable parameters**, delivering extreme computational efficiency tailored for single GPU and Google Colab environments (**NVIDIA T4 15 GB / L4 22.5 GB / A100 40-80 GB**).
 
 ---
@@ -87,7 +87,7 @@ flowchart TD
         REL_TRANS --> PRED_HEAD
     end
 
-    subgraph REGULARIZATION ["6. Multi-Component Objective & Collapif Shield"]
+    subgraph REGULARIZATION ["6. Multi-Component Objective & Collapse Shield"]
         L_PRED["Hybrid Slot Prediction Loss<br/>(Smooth L1 + Cosine Similarity)"]
         L_TEMP["Temporal Multi-Step Rollout Loss<br/>(Rollout Accuracy against Target Slots)"]
         VICREG["LayerNorm VICReg Projector<br/>(Invariance + Variance Hinge + Covariance)"]
@@ -110,7 +110,7 @@ flowchart TD
 
 ## 📊 Trainable Parameter Budget (~15.26M)
 
-Every submodule has been calibrated to deliver maximum modeling capacity while strictly respecting single-accelerator memory budgets. Total trainable parameters are **15,258,538** (validated via `scripts/verify_architecture.py`):
+Every submodule has been calibrated to deliver maximum modeling capacity while strictly respecting single-accelerator memory budgets. Total trainable parameters are **15,256,810** (~15.26M, validated via `scripts/verify_architecture.py`):
 
 | Module Component | PyTorch Implementation | Dimension ($D$) | Depth / Heads / Config | Trainable Parameters | Parameter Share |
 | :--- | :--- | :---: | :---: | :---: | :---: |
@@ -124,7 +124,7 @@ Every submodule has been calibrated to deliver maximum modeling capacity while s
 | **Total Trainable Model** | `NoemaJEPA` | **288** | — | **15,258,538** | **100.00%** |
 
 > [!NOTE]
-> **EMA Target Teacher Memory Zero-Overhead:** The target encoder (`target_encoder`) and target slot attention (`target_slot_attention`) share the architecture of the student modules with `requires_grad = False`. Becauif PyTorch does not track gradients or allocate Adam optimizer states (first and second moments) for frozen parameters, the EMA Teacher incurs zero optimizer memory overhead and negligible compute footprint.
+> **EMA Target Teacher Memory Zero-Overhead:** The target encoder (`target_encoder`) and target slot attention (`target_slot_attention`) share the architecture of the student modules with `requires_grad = False`. Because PyTorch does not track gradients or allocate Adam optimizer states (first and second moments) for frozen parameters, the EMA Teacher incurs zero optimizer memory overhead and negligible compute footprint.
 
 ---
 
@@ -154,7 +154,7 @@ To ensure rigorous reproducibility and eliminate mathematical ambiguity, all cor
           ├─► Hybrid Prediction (Smooth L1 + Cosine)
           ├─► Polyak EMA Target Distance
           ├─► LayerNorm VICReg + SIGReg Log-Det
-          └─► Variance Watchdog Anti-Collapif Feedback
+          └─► Variance Watchdog Anti-Collapse Feedback
 ```
 
 ---
@@ -204,7 +204,7 @@ $$
 
 ### 2. Finite Scalar Quantization (FSQ - Discrete Symbolic Grounding)
 
-To enable structured symbolic reasoning and discrete grounding without the codebook collapif vulnerabilities of traditional VQ-VAEs, Noema-JEPA v2 integrates a **Finite Scalar Quantizer (FSQ)** directly over continuous object slots.
+To enable structured symbolic reasoning and discrete grounding without the codebook collapse vulnerabilities of traditional VQ-VAEs, Noema-JEPA v2 integrates a **Finite Scalar Quantizer (FSQ)** directly over continuous object slots.
 
 Configured with discrete levels $\mathcal{L} = (8, 5, 5, 5)$, the quantizer yields a bounded vocabulary of exactly $8 \times 5 \times 5 \times 5 = 1,000$ discrete symbolic codes.
 
@@ -292,7 +292,7 @@ $$
 **Where:**
 - $\theta_{\text{student}}$ encompasses all trainable weights of `SpatialPatchEncoder` and `SlotAttention`.
 - $\theta_{\text{target}}$ are the mirrored target parameters maintained in evaluation mode with `requires_grad = False`.
-- $\tau_0 = 0.996$ is the baif momentum rate, steadily increasing toward $1.0$ at the end of training.
+- $\tau_0 = 0.996$ is the base momentum rate, steadily increasing toward $1.0$ at the end of training.
 - This temporal asymmetry guarantees that target representations $S_{\text{target}}$ evolve on a much slower, stabilized trajectory, anchoring predictive representations.
 
 ---
@@ -460,7 +460,7 @@ $$
 
 ---
 
-## 🛡️ Variance Watchdog: Active Anti-Collapif Shield
+## 🛡️ Variance Watchdog: Active Anti-Collapse Shield
 
 The `VarianceWatchdog` operates as a closed-loop feedback control system at every optimization step to actively monitor and preempt latent representation collapse:
 
@@ -485,7 +485,7 @@ The architectural and mathematical redesign in v2 delivers substantial empirical
 
 | Evaluation Metric | Noema-JEPA v1 | Noema-JEPA v2 | Technical Rationale & Impact |
 | :--- | :---: | :---: | :--- |
-| **Trainable Parameters** | 14.998M | **15.259M** | +260k params allocated to SAVi transition, FSQ, and action projection. |
+| **Trainable Parameters** | 14.998M | **~15.26M** | +259k params allocated to SAVi transition, FSQ, and action projection. |
 | **Predicted Std Dev (`vicreg_std_pred`)** | `0.0102` *(Collapsed)* | **`0.2649`** *(Healthy)* | **26x Improvement**: Replacing BatchNorm with LayerNorm completely resolved variance shrinkage. |
 | **Cosine Similarity (`cos_sim`)** | `~0.022` | **`0.2950 – 0.3500`** | Hybrid angular alignment (Smooth L1 + Cosine) accelerates directional convergence. |
 | **Prediction Targets (Target Latents)** | Static / Self-Encoder | **EMA Target Teacher (Polyak)** | Decoupled targets eliminate non-stationary drift. |
@@ -592,7 +592,7 @@ Target: ~15.0M | Actual: 15.259M trainable parameters
 >>> Static Image Forward Pass: PASSED
 >>> Video Clip Forward Passes (2D/3D Think & Interpolation): PASSED
 >>> Multi-Component Loss, compute_loss APIs & Backward Pass: PASSED [Gradients Valid]
->>> VarianceWatchdog Anti-Collapif Mechanism: PASSED
+>>> VarianceWatchdog Anti-Collapse Mechanism: PASSED
 >>> ThinkJEPA Embedding Cache: PASSED
 >>> Traditional Datasets & 5D Video DataLoaders: PASSED
 >>> ColabTrainer 5D Video Training: PASSED
@@ -629,14 +629,11 @@ loader = build_noema_dataloader(
     image_size=128,
 )
 
-# 4. Training loop with real-time health monitoring
+# 4. Training loop with real-time health monitoring (EMA updates handled inside train_step)
 for epoch in range(1, 11):
     for step, batch in enumerate(loader):
         loss, metrics, report = trainer.train_step(batch)
-        
-        # Optional: Explicitly update Teacher EMA weights with Polyak decay
-        model.update_ema(momentum=0.996)
-        
+
         if step % 20 == 0:
             print(
                 f"[Epoch {epoch:02d} | Step {step:03d}] "
@@ -684,15 +681,20 @@ Noema-JEPAv1/
 ├── notebooks/
 │   ├── Noema_JEPA_v1_Colab_Guide.py   # Interactive tutorial script in percent-format
 │   └── Noema_JEPA_v1_Colab_Guide.ipynb# Interactive Jupyter/Colab notebook
-└── scripts/
-    └── verify_architecture.py         # 8-step full architecture verification suite
+├── scripts/
+│   ├── verify_architecture.py         # 8-step full architecture verification suite
+│   └── evaluate_checkpoint.py         # Scientific checkpoint evaluation (Rollout, FG-ARI, FSQ)
+└── tests/
+    ├── test_core_math.py              # FiLM, C-JEPA, vectorized rollout & FSQ unit tests
+    ├── test_stability_and_data.py     # Loss tensor-metrics, Watchdog, VLM & collate tests
+    └── test_trainer_and_checkpoint.py # Param groups, checkpoint resume & FG-ARI tests
 ```
 
 ---
 
 ## 📜 Citation & Reference
 
-If you uif Noema-JEPA v2 in your research or project, pleaif cite:
+If you use Noema-JEPA v2 in your research or project, please cite:
 
 ```bibtex
 @software{noema_jepa_v2_2026,

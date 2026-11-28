@@ -61,7 +61,8 @@ class NoemaConfig:
 
     # --- Temporal Slot Tracking (SAVi-style) & Multi-Step Rollout (v2) ---
     use_temporal_slot_tracking: bool = True  # Frame-by-frame recurrent slot tracking when video 5D [B, T, C, H, W] is provided
-    temporal_rollout_steps: int = 1         # Temporal prediction S_hat_{t+1} from S_t in video mode
+    temporal_rollout_steps: int = 1         # Temporal prediction S_hat_{t+1} from S_t in video mode (>1 enables autoregressive rollout loss)
+    rollout_discount: float = 0.8           # Exponential discount factor per horizon step for multi-step rollout loss
     temporal_loss_weight: float = 1.0       # Weight for multi-step temporal slot prediction loss
 
     # --- Action Conditioning (v2) ---

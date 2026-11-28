@@ -1,10 +1,10 @@
 # %% [markdown]
-# # 🧠 Noema-JEPA v1: 15M Parameter World Model with ThinkJEPA vLLM Bridge
+# # 🧠 Noema-JEPA v2: ~15.26M Parameter World Model with ThinkJEPA vLLM Bridge
 # ## NVIDIA A100 GPU Training Guide: CLEVRER & Kubric MOVi (5D Dynamic Video Physics)
 #
 # **Architecture & Benchmark Highlights:**
-# - **Hardware Target:** Calibrated for **NVIDIA A100 (40GB / 80GB SXM/PCIe)** with native `bfloat16`, `TF32` Tensor Cores, and JIT `torch.compile`.
-# - **Trainable Parameter Target:** Exactly **~15.0M trainable parameters** (calibrated at 14.998M).
+# - **Hardware Target:** Calibrated for **NVIDIA A100 (40GB / 80GB SXM/PCIe)** with native `bfloat16` and `TF32` Tensor Cores (`use_compile=False` by default for maximum stability).
+# - **Trainable Parameter Target:** **~15.26M trainable parameters** (calibrated at 15.257M).
 # - **Input Tensor Format:** **5D Video Clips** `[B, T, C, H, W]` ($T=4$ or $T=8$ frames at $128 \times 128$ resolution).
 # - **Dynamic Benchmarks:**
 #   1. **CLEVRER (MIT CSAIL / Yi et al., 2020):** 20,000 video clips with rigid-body collisions, trajectory dynamics, and causal events.
@@ -153,7 +153,7 @@ else:
 
 # %% [markdown]
 # ### 🏗️ Cell 2: Architecture Initialization & Parameter Verification (~15.0M Params)
-# Instantiates Noema-JEPA v1 with the A100 Video preset (`for_a100_video`).
+# Instantiates Noema-JEPA v2 with the A100 Video preset (`for_a100_video`).
 
 # %%
 from noema_jepa.config import NoemaConfig
@@ -176,7 +176,7 @@ config = NoemaConfig.for_a100_video(
     batch_size=64,       # High batch size exploiting A100/L4 memory bandwidth
     learning_rate=3e-4,  # Calibrated for stable, non-divergent 30+ epoch convergence
     amp_dtype="bfloat16",
-    use_compile=False,   # Set True for torch.compile JIT acceleration if Triton is supported
+    use_compile=False,   # Disabled by default for maximum stability; set True only if Triton is supported
     num_workers=4,
 )
 
@@ -234,6 +234,7 @@ train_loader = build_noema_dataloader(
     shuffle=True,
     download=AUTO_DOWNLOAD_REAL_DATA,
     synthetic_fallback=True,  # Seamless high-fidelity procedural dynamics if raw .mp4 are absent
+    cache_dir=CACHE_DIR,
     pin_memory=True,
     drop_last=True,
 )
@@ -325,7 +326,7 @@ training_history = {
 }
 
 print("\n" + "=" * 70)
-print(f"  LAUNCHING NOEMA-JEPA v1 A100 TRAINING: {DATASET_CHOICE.upper()} (5D VIDEO)")
+print(f"  LAUNCHING NOEMA-JEPA v2 A100 TRAINING: {DATASET_CHOICE.upper()} (5D VIDEO)")
 print(f"  Configuration: bfloat16 AMP | TF32 Tensor Cores | Batch Size: {config.batch_size}")
 print("=" * 70)
 
@@ -420,4 +421,4 @@ if len(training_history["epoch"]) > 1:
     plt.tight_layout()
     plt.show()
 
-print("\n✅ Noema-JEPA v1 A100 Video World Model Training Guide Complete!")
+print("\n✅ Noema-JEPA v2 A100 Video World Model Training Guide Complete!")
