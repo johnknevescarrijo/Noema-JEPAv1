@@ -179,6 +179,7 @@ class CJEPAObjectPredictor(nn.Module):
         c_scene: Optional[torch.Tensor] = None,
         action: Optional[torch.Tensor] = None,
         modulation_scale: float = 1.0,
+        num_masked: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -187,6 +188,7 @@ class CJEPAObjectPredictor(nn.Module):
             c_scene: ThinkJEPA global semantic context vector [B, embed_dim].
             action: Optional action vector [B, action_dim].
             modulation_scale: Dynamic FiLM scale multiplier from VarianceWatchdog.
+            num_masked: Optional known count of masked slots per sample to avoid CPU-GPU sync.
 
         Returns:
             Tuple of:
@@ -221,7 +223,8 @@ class CJEPAObjectPredictor(nn.Module):
 
         # Extract predictions specifically at masked positions from predicted_slots
         # (Fixes v1 bug where pred_head was erroneously executed twice)
-        num_masked = mask[0].sum().item()
+        if num_masked is None:
+            num_masked = int(mask[0].sum().item())
         pred_masked = predicted_slots[mask].reshape(B, num_masked, D)
 
         return pred_masked, predicted_slots
@@ -274,7 +277,7 @@ class CJEPAObjectPredictor(nn.Module):
         modulation_scale: float = 1.0,
     ) -> torch.Tensor:
         """
-        Rollout temporal slot transitions across frames S_{0:T-1} -> S_hat_{1:T}.
+        Vectorized temporal slot transitions across frames S_{0:T-1} -> S_hat_{1:T}.
 
         Args:
             slots_seq: Sequence of slot states [B, T, num_slots, embed_dim].
@@ -286,17 +289,73 @@ class CJEPAObjectPredictor(nn.Module):
             pred_future_slots: Predicted next-step slots [B, T-1, num_slots, embed_dim].
         """
         B, T, S, D = slots_seq.shape
-        pred_steps = []
-        for t in range(T - 1):
+        Tm1 = T - 1
+        c_scene = self._apply_cond_dropout(c_scene)
+
+        flat_slots = slots_seq[:, :-1].reshape(B * Tm1, S, D)
+
+        flat_actions: Optional[torch.Tensor] = None
+        if actions is not None:
+            if actions.ndim == 3:
+                flat_actions = actions[:, :-1].reshape(B * Tm1, -1)
+            else:
+                flat_actions = actions.unsqueeze(1).expand(B, Tm1, -1).reshape(B * Tm1, -1)
+
+        flat_c_scene: Optional[torch.Tensor] = None
+        if c_scene is not None:
+            if c_scene.ndim == 3:
+                flat_c_scene = c_scene[:, :Tm1].reshape(B * Tm1, -1)
+            else:
+                flat_c_scene = c_scene.unsqueeze(1).expand(B, Tm1, -1).reshape(B * Tm1, -1)
+
+        pred_flat = self.predict_next_step(
+            slots=flat_slots,
+            action=flat_actions,
+            c_scene=flat_c_scene,
+            modulation_scale=modulation_scale,
+            _apply_cfg_dropout=False,
+        )
+        return pred_flat.reshape(B, Tm1, S, D)
+
+    def rollout_autoregressive(
+        self,
+        init_slots: torch.Tensor,
+        num_steps: int,
+        actions: Optional[torch.Tensor] = None,
+        c_scene: Optional[torch.Tensor] = None,
+        modulation_scale: float = 1.0,
+    ) -> torch.Tensor:
+        """
+        Autoregressively rolls out predicted slots S_hat_{t+1} for `num_steps` steps.
+
+        Args:
+            init_slots: Initial object slots [B, num_slots, embed_dim].
+            num_steps: Number of future steps H to roll out.
+            actions: Optional action tensor [B, H, action_dim] or [B, action_dim].
+            c_scene: Optional semantic context [B, embed_dim] or [B, H, embed_dim].
+            modulation_scale: FiLM scale multiplier.
+
+        Returns:
+            rollout_slots: [B, num_steps, num_slots, embed_dim].
+        """
+        B, S, D = init_slots.shape
+        if num_steps <= 0:
+            return init_slots.new_empty(B, 0, S, D)
+
+        c_scene = self._apply_cond_dropout(c_scene)
+        curr = init_slots
+        preds = []
+        for step in range(num_steps):
             act_t = None
             if actions is not None:
-                act_t = actions[:, t] if actions.ndim == 3 else actions
-            c_t = c_scene[:, t] if (c_scene is not None and c_scene.ndim == 3) else c_scene
-            pred_t = self.predict_next_step(
-                slots=slots_seq[:, t],
+                act_t = actions[:, step] if actions.ndim == 3 else actions
+            c_t = c_scene[:, step] if (c_scene is not None and c_scene.ndim == 3) else c_scene
+            curr = self.predict_next_step(
+                slots=curr,
                 action=act_t,
                 c_scene=c_t,
                 modulation_scale=modulation_scale,
+                _apply_cfg_dropout=False,
             )
-            pred_steps.append(pred_t)
-        return torch.stack(pred_steps, dim=1)
+            preds.append(curr)
+        return torch.stack(preds, dim=1)

@@ -331,6 +331,7 @@ class NoemaJEPA(nn.Module):
             c_scene=c_scene,
             action=pred_action,
             modulation_scale=modulation_scale,
+            num_masked=num_masked,
         )
 
         # 7. VICReg projections (computed over masked slots)
@@ -376,6 +377,21 @@ class NoemaJEPA(nn.Module):
             outputs["target_next_slots"] = target_next_slots
             outputs["slot_trajectories"] = student_trajectories
             outputs["target_slot_trajectories"] = target_trajectories
+
+            rollout_steps = int(getattr(self.config, "temporal_rollout_steps", 1))
+            if rollout_steps > 1 and images.size(1) > 2:
+                horizon = min(rollout_steps, images.size(1) - 1)
+                rollout_c = c_scene_seq[:, :horizon] if c_scene_seq is not None else c_scene
+                rollout_act = actions[:, :horizon] if (actions is not None and actions.ndim == 3) else actions
+                pred_rollout_slots = self.predictor.rollout_autoregressive(
+                    init_slots=quantized_trajectories[:, 0],
+                    num_steps=horizon,
+                    actions=rollout_act,
+                    c_scene=rollout_c,
+                    modulation_scale=modulation_scale,
+                )
+                outputs["pred_rollout_slots"] = pred_rollout_slots
+                outputs["target_rollout_slots"] = target_trajectories[:, 1 : 1 + horizon].detach()
 
         return outputs
 

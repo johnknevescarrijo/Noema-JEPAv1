@@ -224,7 +224,7 @@ class ColabTrainer:
                     actions=actions,
                     modulation_scale=mod_scale,
                 )
-                loss, metrics = self.loss_fn(outputs)
+                loss, raw_metrics = self.loss_fn(outputs, return_tensor_metrics=True)
         except Exception as fwd_exc:
             if self.is_compiled:
                 print(f"[ColabTrainer Warning] Compiled forward pass encountered error ({fwd_exc}). Falling back to eager execution.")
@@ -237,12 +237,18 @@ class ColabTrainer:
                         actions=actions,
                         modulation_scale=mod_scale,
                     )
-                    loss, metrics = self.loss_fn(outputs)
+                    loss, raw_metrics = self.loss_fn(outputs, return_tensor_metrics=True)
             else:
                 raise fwd_exc
 
         # Scaled backward pass
         self.scaler.scale(loss).backward()
+
+        # Materialize scalar metrics only AFTER backward() to avoid pre-backward CPU-GPU syncs
+        metrics = {
+            k: float(v.item()) if isinstance(v, torch.Tensor) else float(v)
+            for k, v in raw_metrics.items()
+        }
 
         if self.config.grad_clip_norm > 0:
             self.scaler.unscale_(self.optimizer)

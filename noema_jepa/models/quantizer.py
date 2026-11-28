@@ -136,14 +136,13 @@ class FSQSlotQuantizer(nn.Module):
         # Residual blend preserving continuous geometry while infusing discrete codebook structure
         slots_out = slots + self.residual_weight * z_proj
 
-        # Compute codebook usage and perplexity in torch.no_grad()
+        # Compute codebook usage and perplexity in torch.no_grad() without CPU-GPU sync
         with torch.no_grad():
             flat_indices = indices.reshape(-1)
-            unique_codes = torch.unique(flat_indices)
-            codebook_usage = float(len(unique_codes)) / float(self.total_codes)
+            counts = torch.bincount(flat_indices, minlength=self.total_codes).float()
+            codebook_usage = (counts > 0).float().mean()
 
             # Perplexity calculation: exp(Entropy)
-            counts = torch.bincount(flat_indices, minlength=self.total_codes).float()
             total_items = counts.sum()
             probs = counts / (total_items + 1e-10)
             probs_active = probs[probs > 0]
@@ -152,7 +151,7 @@ class FSQSlotQuantizer(nn.Module):
 
             metrics = {
                 "fsq_perplexity": perplexity.detach(),
-                "fsq_codebook_usage": torch.tensor(codebook_usage, device=slots.device),
+                "fsq_codebook_usage": codebook_usage.detach(),
             }
 
         return slots_out, metrics
