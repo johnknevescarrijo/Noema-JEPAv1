@@ -51,8 +51,7 @@ class CJEPABlock(nn.Module):
             cond_dropout=cond_dropout,
         )
 
-        # FeedForward block
-        self.norm2 = nn.LayerNorm(embed_dim)
+        # FeedForward block (norm is already applied inside self.film)
         hidden_dim = int(embed_dim * mlp_ratio)
         self.mlp = nn.Sequential(
             nn.Linear(embed_dim, hidden_dim),
@@ -67,6 +66,7 @@ class CJEPABlock(nn.Module):
         x: torch.Tensor,
         c_scene: Optional[torch.Tensor] = None,
         modulation_scale: float = 1.0,
+        apply_cond_dropout: bool = False,
     ) -> torch.Tensor:
         B, S, D = x.shape
 
@@ -83,11 +83,14 @@ class CJEPABlock(nn.Module):
         attn_out = attn_out.permute(0, 2, 1, 3).reshape(B, S, D)
         x = x + self.proj(attn_out)
 
-        # 2. FiLM Modulation
-        x = self.film(x, c_scene=c_scene, modulation_scale=modulation_scale)
-
-        # 3. FeedForward
-        x = x + self.mlp(self.norm2(x))
+        # 2. FiLM Modulation (includes LayerNorm) + 3. FeedForward with residual
+        modulated = self.film(
+            x,
+            c_scene=c_scene,
+            modulation_scale=modulation_scale,
+            apply_cond_dropout=apply_cond_dropout,
+        )
+        x = x + self.mlp(modulated)
         return x
 
 
@@ -113,6 +116,7 @@ class CJEPAObjectPredictor(nn.Module):
         self.embed_dim = embed_dim
         self.max_slots = max_slots
         self.action_dim = action_dim
+        self.cond_dropout = cond_dropout
 
         # Learnable MASK token for masked object slots
         self.mask_token = nn.Parameter(torch.randn(1, 1, embed_dim) * 0.02)
@@ -153,6 +157,21 @@ class CJEPAObjectPredictor(nn.Module):
             nn.Linear(embed_dim, embed_dim),
         )
 
+    def _apply_cond_dropout(self, c_scene: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+        """Sample CFG conditioning dropout once per batch across all predictor blocks."""
+        if c_scene is None or not self.training or self.cond_dropout <= 0.0:
+            return c_scene
+        mask_shape = (c_scene.size(0),) + (1,) * (c_scene.ndim - 1)
+        drop_mask = torch.bernoulli(
+            torch.full(
+                mask_shape,
+                1.0 - self.cond_dropout,
+                device=c_scene.device,
+                dtype=c_scene.dtype,
+            )
+        )
+        return c_scene * drop_mask
+
     def forward(
         self,
         slots: torch.Tensor,
@@ -176,6 +195,7 @@ class CJEPAObjectPredictor(nn.Module):
         """
         B, S, D = slots.shape
         pos = self.slot_pos_embed[:, :S, :]
+        c_scene = self._apply_cond_dropout(c_scene)
 
         # Replace masked slots with learnable mask token
         mask_expanded = mask.unsqueeze(-1)  # [B, S, 1]
@@ -187,9 +207,14 @@ class CJEPAObjectPredictor(nn.Module):
         if action is not None:
             x = x + self.action_proj(action).unsqueeze(1)
 
-        # Process through modulated relational blocks
+        # Process through modulated relational blocks (CFG dropout already applied above)
         for blk in self.blocks:
-            x = blk(x, c_scene=c_scene, modulation_scale=modulation_scale)
+            x = blk(
+                x,
+                c_scene=c_scene,
+                modulation_scale=modulation_scale,
+                apply_cond_dropout=False,
+            )
 
         x = self.norm(x)
         predicted_slots = self.pred_head(x)
@@ -207,6 +232,7 @@ class CJEPAObjectPredictor(nn.Module):
         action: Optional[torch.Tensor] = None,
         c_scene: Optional[torch.Tensor] = None,
         modulation_scale: float = 1.0,
+        _apply_cfg_dropout: bool = True,
     ) -> torch.Tensor:
         """
         Predicts next-step object slots S_{t+1} from current slots S_t and optional action a_t.
@@ -222,13 +248,20 @@ class CJEPAObjectPredictor(nn.Module):
         """
         B, S, D = slots.shape
         pos = self.slot_pos_embed[:, :S, :]
+        if _apply_cfg_dropout:
+            c_scene = self._apply_cond_dropout(c_scene)
         x = slots + pos
 
         if action is not None:
             x = x + self.action_proj(action).unsqueeze(1)
 
         for blk in self.blocks:
-            x = blk(x, c_scene=c_scene, modulation_scale=modulation_scale)
+            x = blk(
+                x,
+                c_scene=c_scene,
+                modulation_scale=modulation_scale,
+                apply_cond_dropout=False,
+            )
 
         x = self.norm(x)
         return self.pred_head(x)
