@@ -692,6 +692,12 @@ Noema-JEPAv1/
 
 ---
 
+## 📐 Formalização Matemática em Lean 4 + Mathlib4
+
+Toda a formulação matemática do Noema-JEPA v2 (Slot Attention, Predictor, FSQ, FiLM, EMA, Losses, SIGReg Log-Det e Variance Watchdog) está formalizada e verificada mecanicamente em Lean 4 + Mathlib4 (zero `sorry`, zero axiomas customizados) em [`lean/README.md`](lean/README.md).
+
+---
+
 ## 📜 Citation & Reference
 
 If you use Noema-JEPA v2 in your research or project, please cite:
