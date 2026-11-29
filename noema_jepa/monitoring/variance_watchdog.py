@@ -112,8 +112,8 @@ class VarianceWatchdog:
             self.collapse_warnings_total += 1
             status = "CRITICAL" if is_critical else "WARNING"
 
-            # Apply aggressive damping
-            rate = self.decay_rate if is_warning else (self.decay_rate ** 1.5)
+            # Apply aggressive damping (CRITICAL damps strictly stronger than WARNING)
+            rate = (self.decay_rate ** 1.5) if is_critical else self.decay_rate
             self.current_modulation_scale = max(
                 self.min_scale,
                 self.current_modulation_scale * rate,
