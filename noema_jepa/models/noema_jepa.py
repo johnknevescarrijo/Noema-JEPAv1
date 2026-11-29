@@ -235,6 +235,7 @@ class NoemaJEPA(nn.Module):
         modulation_scale: float = 1.0,
         actions: Optional[torch.Tensor] = None,
         has_think_mask: Optional[torch.Tensor] = None,
+        return_attn: bool = False,
         **kwargs,
     ) -> Dict[str, torch.Tensor]:
         """
@@ -264,10 +265,16 @@ class NoemaJEPA(nn.Module):
         shared_init_slots = self.slot_attention.get_initial_slots(B).detach() if use_ema else None
 
         # 1. Feature extraction & slot discovery (SAVi video mode vs static image mode)
+        slot_attn_maps: Optional[torch.Tensor] = None
         if use_temporal:
             # Student pass
             student_features = self.encoder(images, return_per_frame=True)  # [B, T, N, D]
-            student_trajectories, student_slots = self.slot_attention.forward_video(student_features)
+            if return_attn:
+                student_trajectories, student_slots, slot_attn_maps = self.slot_attention.forward_video(
+                    student_features, return_attn=True
+                )
+            else:
+                student_trajectories, student_slots = self.slot_attention.forward_video(student_features)
 
             # Target pass (Teacher EMA or detached student)
             if use_ema:
@@ -282,7 +289,10 @@ class NoemaJEPA(nn.Module):
         else:
             # Student pass
             student_features = self.encoder(images)  # [B, N, D]
-            student_slots = self.slot_attention(student_features)  # [B, K, D]
+            if return_attn:
+                student_slots, slot_attn_maps = self.slot_attention(student_features, return_attn=True)
+            else:
+                student_slots = self.slot_attention(student_features)  # [B, K, D]
 
             # Target pass
             if use_ema:
@@ -383,6 +393,8 @@ class NoemaJEPA(nn.Module):
             "modulation_scale": torch.tensor(modulation_scale, device=device),
             **fsq_metrics,
         }
+        if slot_attn_maps is not None:
+            outputs["slot_attention_maps"] = slot_attn_maps
 
         # 9. Multi-step temporal rollout prediction when in video mode with T > 1
         if use_temporal and images.size(1) > 1:

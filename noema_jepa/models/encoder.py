@@ -7,7 +7,7 @@ Supports:
 """
 
 import math
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -249,16 +249,19 @@ class SlotAttention(nn.Module):
         inputs: torch.Tensor,
         num_slots: Optional[int] = None,
         init_slots: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        return_attn: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """
         Args:
             inputs: Spatial feature tokens [B, N_patches, in_features].
             num_slots: Optional override for slot count.
             init_slots: Optional initial slot representations [B, K, slot_dim].
                         If provided, uses these initial queries directly (e.g. SAVi tracking or EMA alignment).
+            return_attn: If True, also returns the final competitive attention map [B, K, N]
+                         (softmax over slots, summing to 1 per patch).
 
         Returns:
-            Discovered object slots of shape [B, num_slots, slot_dim].
+            Discovered object slots [B, K, slot_dim], or (slots, attn) when return_attn=True.
         """
         B, N, _ = inputs.shape
         K = num_slots if num_slots is not None else self.num_slots
@@ -274,6 +277,7 @@ class SlotAttention(nn.Module):
         k = self.project_k(inputs_norm)  # [B, N, D]
         v = self.project_v(inputs_norm)  # [B, N, D]
 
+        last_attn: Optional[torch.Tensor] = None
         for _ in range(self.iters):
             slots_prev = slots
             slots_norm = self.norm_slots(slots)
@@ -285,6 +289,7 @@ class SlotAttention(nn.Module):
             
             # Softmax over SLOTS dimension (slots compete for patches)
             attn = dots.softmax(dim=1)  # [B, K, N]
+            last_attn = attn
 
             # Re-normalize along patch dimension (with eps safe guard)
             attn_norm = (attn + self.eps) / (attn.sum(dim=-1, keepdim=True) + self.eps)
@@ -302,6 +307,9 @@ class SlotAttention(nn.Module):
             # Residual MLP refinement
             slots = slots + self.mlp(self.norm_pre_ffn(slots))
 
+        if return_attn:
+            assert last_attn is not None
+            return slots, last_attn
         return slots
 
     def forward_video(
@@ -309,7 +317,11 @@ class SlotAttention(nn.Module):
         frame_features: torch.Tensor,
         num_slots: Optional[int] = None,
         init_slots: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return_attn: bool = False,
+    ) -> Union[
+        Tuple[torch.Tensor, torch.Tensor],
+        Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ]:
         """
         SAVi-style recurrent slot propagation across a temporal sequence of frames.
 
@@ -317,26 +329,40 @@ class SlotAttention(nn.Module):
             frame_features: Spatial features per frame of shape [B, T, N, in_features].
             num_slots: Optional override for slot count.
             init_slots: Optional initial slot queries at t=0 of shape [B, K, slot_dim].
+            return_attn: If True, also returns per-frame competitive attention maps [B, T, K, N].
 
         Returns:
             trajectories: Slot states across all time steps [B, T, K, slot_dim].
             consolidated: Consolidated slot representations at the final frame [B, K, slot_dim].
+            attn_maps (optional): Competitive attention maps [B, T, K, N] if return_attn=True.
         """
         B, T, N, _ = frame_features.shape
         K = num_slots if num_slots is not None else self.num_slots
 
         trajectories = []
+        attn_maps = []
         current_slots: Optional[torch.Tensor] = None
 
         for t in range(T):
             feat_t = frame_features[:, t]  # [B, N, in_features]
             if t == 0:
-                current_slots = self.forward(feat_t, num_slots=K, init_slots=init_slots)
+                step_init = init_slots
             else:
-                pred_init = current_slots + self.temporal_transition(current_slots)
-                current_slots = self.forward(feat_t, num_slots=K, init_slots=pred_init)
+                assert current_slots is not None
+                step_init = current_slots + self.temporal_transition(current_slots)
+
+            if return_attn:
+                current_slots, attn_t = self.forward(
+                    feat_t, num_slots=K, init_slots=step_init, return_attn=True
+                )
+                attn_maps.append(attn_t)
+            else:
+                current_slots = self.forward(feat_t, num_slots=K, init_slots=step_init)
             trajectories.append(current_slots)
 
         trajectories_tensor = torch.stack(trajectories, dim=1)  # [B, T, K, slot_dim]
         consolidated = trajectories_tensor[:, -1]               # [B, K, slot_dim]
+        if return_attn:
+            attn_tensor = torch.stack(attn_maps, dim=1)         # [B, T, K, N]
+            return trajectories_tensor, consolidated, attn_tensor
         return trajectories_tensor, consolidated
