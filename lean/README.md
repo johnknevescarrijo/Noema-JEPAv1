@@ -34,9 +34,5 @@ lake env lean NoemaJEPA/Audit.lean
 
 ## Nota Técnica de Auditoria (`variance_watchdog.py:116`)
 
-Durante a formalização de [`NoemaJEPA/Watchdog.lean`](NoemaJEPA/Watchdog.lean), identificou-se uma discrepância sutil na implementação Python em `noema_jepa/monitoring/variance_watchdog.py:106-116`:
-- `is_critical` verifica `std < self.threshold * 0.5` e `is_warning` verifica `std < self.threshold`.
-- Como `is_critical` implica `is_warning`, a expressão na linha 116:
-  `rate = self.decay_rate if is_warning else (self.decay_rate ** 1.5)`
-  sempre seleciona `self.decay_rate`, tornando `self.decay_rate ** 1.5` inalcançável em runtime.
-- Em `NoemaJEPA/Watchdog.lean`, formalizamos a lei de controle pretendida onde o regime `.critical` aplica estritamente `decay_rate ^ (3/2 : ℝ)` (`watchdog_critical_damps_stronger`).
+Durante a formalização de [`NoemaJEPA/Watchdog.lean`](NoemaJEPA/Watchdog.lean), identificou-se que na implementação Python original de `noema_jepa/monitoring/variance_watchdog.py:106-116`, `is_warning` (`std < self.threshold`) sombreava `is_critical` (`std < self.threshold * 0.5`), tornando `self.decay_rate ** 1.5` inalcançável em runtime.
+- A precedência em `noema_jepa/monitoring/variance_watchdog.py:116` foi corrigida para `rate = (self.decay_rate ** 1.5) if is_critical else self.decay_rate`, alinhando integralmente o código Python com a lei de controle formalizada em `NoemaJEPA/Watchdog.lean` e com o teorema `watchdog_critical_damps_stronger`.
