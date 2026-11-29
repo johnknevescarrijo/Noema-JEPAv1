@@ -55,6 +55,35 @@ def test_variance_watchdog_damps_on_collapse_and_bounds_history():
     assert watchdog.get_modulation_scale() < 1.0
 
 
+def test_variance_watchdog_critical_damps_stronger_than_warning():
+    cfg = NoemaConfig(
+        watchdog_std_threshold=0.10,
+        watchdog_decay_rate=0.8,
+        initial_film_modulation_scale=1.0,
+        min_film_modulation_scale=0.05,
+        think_loss_weight=0.1,
+    )
+    wd_critical = VarianceWatchdog(cfg)
+    wd_warning = VarianceWatchdog(cfg)
+
+    # CRITICAL: std < 0.5 * threshold (= 0.05) -> rate = decay_rate ** 1.5
+    rep_crit = wd_critical.step({"metric_raw_slot_intra_std": 0.02, "metric_raw_slot_batch_std": 0.20})
+    # WARNING: 0.5 * threshold <= std < threshold -> rate = decay_rate
+    rep_warn = wd_warning.step({"metric_raw_slot_intra_std": 0.07, "metric_raw_slot_batch_std": 0.20})
+
+    expected_crit_rate = 0.8 ** 1.5
+    expected_warn_rate = 0.8
+
+    assert rep_crit.status == "CRITICAL"
+    assert rep_warn.status == "WARNING"
+    assert rep_crit.current_modulation_scale == pytest.approx(1.0 * expected_crit_rate)
+    assert rep_crit.current_think_weight == pytest.approx(0.1 * expected_crit_rate)
+    assert rep_warn.current_modulation_scale == pytest.approx(1.0 * expected_warn_rate)
+    assert rep_warn.current_think_weight == pytest.approx(0.1 * expected_warn_rate)
+    assert rep_crit.current_modulation_scale < rep_warn.current_modulation_scale
+    assert rep_crit.current_think_weight < rep_warn.current_think_weight
+
+
 def test_collate_fn_partial_think_mask_and_bridge_fallback():
     batch = [
         {"images": torch.randn(3, 32, 32), "think_embeddings": torch.ones(64), "sample_id": "a"},
