@@ -1,0 +1,16 @@
+name = "NoemaJEPA"
+version = "0.1.0"
+keywords = ["math"]
+defaultTargets = ["NoemaJEPA"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.16.0"
+
+[[lean_lib]]
+name = "NoemaJEPA"

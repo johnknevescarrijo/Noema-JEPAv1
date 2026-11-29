@@ -65,3 +65,7 @@ cache/
 *.swo
 *~
 .DS_Store
+
+# Lean 4 / Lake
+lean/.lake/
+lean/build/
