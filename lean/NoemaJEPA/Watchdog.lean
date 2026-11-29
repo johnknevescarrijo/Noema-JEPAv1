@@ -9,15 +9,15 @@ Formalization of the `VarianceWatchdog` closed-loop feedback controller
 
 1. **Configuration, State & Classification** (`WatchdogConfig`, `WatchdogState`,
    `WatchdogStatus`, `classifyStatus`, `watchdogStep`, `watchdogIter`):
-   - Models the intended 4-mode control law: `critical` damps with `decay_rate ^ (3/2 : ℝ)`
+   - Models the 4-mode control law: `critical` damps with `decay_rate ^ (3/2 : ℝ)`
      and `warning` damps with `decay_rate`.
-   - **Code-audit note on `noema_jepa/monitoring/variance_watchdog.py:116`:**
-     In the Python implementation, `is_critical` (`std < 0.5 * threshold`) implies
-     `is_warning` (`std < threshold`), and line 116 writes
-     `rate = self.decay_rate if is_warning else (self.decay_rate ** 1.5)`,
-     which shadows `is_critical` and makes `decay_rate ** 1.5` unreachable in Python.
-     Here we formalize the intended control law where `critical` strictly uses
-     `decay_rate ^ (3/2 : ℝ)`.
+   - **Code-audit note (`noema_jepa/monitoring/variance_watchdog.py:116`):**
+     During the formalization audit, a precedence bug was identified where
+     `is_warning` shadowed `is_critical` (`rate = self.decay_rate if is_warning else (self.decay_rate ** 1.5)`).
+     This was fixed in `variance_watchdog.py:116` to
+     `rate = (self.decay_rate ** 1.5) if is_critical else self.decay_rate`,
+     bringing the Python implementation into exact 1-to-1 correspondence with the
+     Lean 4 control law and `watchdog_critical_damps_stronger`.
 2. **Safety & Monotonicity Theorems**:
    - `watchdog_critical_damps_stronger`: `0 < decay < 1 → decay ^ (3/2 : ℝ) < decay`
    - `watchdog_step_scale_invariant`, `watchdog_step_think_invariant`
