@@ -57,3 +57,20 @@ custom axioms.
 #print axioms NoemaJEPA.Watchdog.watchdog_critical_damps_stronger
 #print axioms NoemaJEPA.Watchdog.watchdog_iter_invariants
 #print axioms NoemaJEPA.Watchdog.watchdog_damping_monotone
+
+-- 9. LayerNorm
+#print axioms NoemaJEPA.LayerNorm.layerNorm_shift_invariant
+#print axioms NoemaJEPA.LayerNorm.layerNorm_mean_zero
+#print axioms NoemaJEPA.LayerNorm.layerNorm_var_lt_one
+#print axioms NoemaJEPA.LayerNorm.layerNorm_batch_independent_energy
+
+-- 10. STE
+#print axioms NoemaJEPA.STE.hasDerivAt_fsqBound
+#print axioms NoemaJEPA.STE.fsqSTEDeriv_pos
+#print axioms NoemaJEPA.STE.fsqSTEDeriv_le_halfL
+#print axioms NoemaJEPA.STE.fsq_normalized_quant_error_le
+
+-- 11. GRU
+#print axioms NoemaJEPA.GRU.gruCell_bound_preservation
+#print axioms NoemaJEPA.GRU.gruIter_bounded
+#print axioms NoemaJEPA.GRU.gruCell_strict_contraction_in_prev
