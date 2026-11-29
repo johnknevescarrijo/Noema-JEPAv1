@@ -19,64 +19,10 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from noema_jepa.config import NoemaConfig
+from noema_jepa.eval.downstream import compute_fg_ari
 from noema_jepa.models.noema_jepa import NoemaJEPA
 from noema_jepa.losses.vicreg import NoemaWorldModelLoss
 from noema_jepa.data.datasets import build_noema_dataloader
-
-
-def compute_fg_ari(pred_masks: torch.Tensor, true_masks: torch.Tensor) -> float:
-    """
-    Computes Foreground Adjusted Rand Index (FG-ARI) for object discovery evaluation.
-
-    Args:
-        pred_masks: Predicted slot assignment IDs [B, H, W] / [H, W] or soft masks [B, S, H, W].
-        true_masks: Ground-truth instance IDs [B, H, W] / [H, W] where 0 is background.
-
-    Returns:
-        Mean FG-ARI across batch items in [-1.0, 1.0].
-    """
-    if pred_masks.ndim == 4:
-        pred_masks = pred_masks.argmax(dim=1)
-    if pred_masks.ndim == 2:
-        pred_masks = pred_masks.unsqueeze(0)
-    if true_masks.ndim == 2:
-        true_masks = true_masks.unsqueeze(0)
-
-    scores: List[float] = []
-    for p_img, t_img in zip(pred_masks, true_masks):
-        fg = t_img.reshape(-1) > 0
-        n = int(fg.sum().item())
-        if n < 2:
-            scores.append(1.0)
-            continue
-
-        p_fg = p_img.reshape(-1)[fg]
-        t_fg = t_img.reshape(-1)[fg]
-        _, p_ids = torch.unique(p_fg, return_inverse=True)
-        _, t_ids = torch.unique(t_fg, return_inverse=True)
-
-        k_p = int(p_ids.max().item()) + 1
-        k_t = int(t_ids.max().item()) + 1
-        contingency = torch.zeros((k_p, k_t), dtype=torch.float64, device=p_img.device)
-        flat_idx = p_ids * k_t + t_ids
-        contingency.view(-1).scatter_add_(0, flat_idx, torch.ones_like(flat_idx, dtype=torch.float64))
-
-        sum_comb_c = (contingency * (contingency - 1.0) * 0.5).sum()
-        a = contingency.sum(dim=1)
-        b = contingency.sum(dim=0)
-        sum_comb_a = (a * (a - 1.0) * 0.5).sum()
-        sum_comb_b = (b * (b - 1.0) * 0.5).sum()
-        n_comb = float(n * (n - 1)) * 0.5
-
-        expected = (sum_comb_a * sum_comb_b) / max(n_comb, 1.0)
-        max_index = 0.5 * (sum_comb_a + sum_comb_b)
-        denom = max_index - expected
-        if abs(float(denom.item())) < 1e-12:
-            scores.append(1.0 if abs(float((sum_comb_c - expected).item())) < 1e-12 else 0.0)
-        else:
-            scores.append(float(((sum_comb_c - expected) / denom).item()))
-
-    return float(sum(scores) / max(len(scores), 1))
 
 
 def _reconstruct_config(ckpt: dict) -> NoemaConfig:

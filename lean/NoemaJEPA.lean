@@ -6,3 +6,6 @@ import NoemaJEPA.EMA
 import NoemaJEPA.Losses
 import NoemaJEPA.SIGReg
 import NoemaJEPA.Watchdog
+import NoemaJEPA.LayerNorm
+import NoemaJEPA.STE
+import NoemaJEPA.GRU

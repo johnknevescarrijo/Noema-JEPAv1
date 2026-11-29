@@ -2,7 +2,7 @@
 
 Este diretório contém a formalização matemática completa dos componentes centrais do **Noema-JEPA v2** em **Lean 4 (`v4.16.0`)** sobre **Mathlib4 (`v4.16.0`)**, com **zero `sorry`**, **zero `admit`** e **zero axiomas customizados**.
 
-## Catálogo de Módulos (8 Módulos + Auditoria)
+## Catálogo de Módulos (11 Módulos + Auditoria)
 
 | Módulo | Componente Python / Seção README | Principais Teoremas Provados |
 | :--- | :--- | :--- |
@@ -14,7 +14,10 @@ Este diretório contém a formalização matemática completa dos componentes ce
 | [`NoemaJEPA/Losses.lean`](NoemaJEPA/Losses.lean) | `noema_jepa/losses/vicreg.py` (`VICRegLoss`, `NoemaWorldModelLoss`, Seção 6) | `smoothL1_nonneg`, `smoothL1_symm`, `smoothL1_eq_zero_iff`, `smoothL1_le_half_sq`, `smoothL1_continuous`, `cosineSim_bounds`, `cosineLoss_bounds`, `cosineLoss_self`, `cosineLoss_pos_smul`, `hybridPredLoss_nonneg`, `hybridPredLoss_self`, `rolloutWeight_pos`, `rolloutWeight_sum_one`, `rolloutWeight_antitone`, `rolloutLoss_nonneg`, `vicreg_sim_nonneg`, `vicreg_std_pos`, `vicreg_var_nonneg`, `vicreg_var_zero_iff`, `vicreg_cov_nonneg`, `vicreg_total_nonneg`, `empCov_isHermitian`, `empCov_posSemidef`, `intraSceneLoss_nonneg`, `intraSceneLoss_zero_of_healthy`, `thinkAlignLoss_nonneg`, `noemaTotalLoss_nonneg` |
 | [`NoemaJEPA/SIGReg.lean`](NoemaJEPA/SIGReg.lean) | `noema_jepa/losses/vicreg.py` (`SIGRegLoss`, Seção 6.D) | `cov_reg_posDef`, `cov_reg_det_pos`, `normalized_gramLeft_posSemidef`, `normalized_gramRight_posSemidef`, `normalized_gramLeft_trace_le_one`, `normalized_gramRight_trace_le_one`, `gram_reg_posDef`, `gram_reg_det_ge_one`, `gram_reg_det_le_am_gm`, `sigreg_logdet_le_max`, `sigreg_spectral_penalty_nonneg`, `sigreg_spectral_penalty_zero_of_isotropic`, `sigreg_spectral_penalty_eq_zero_iff`, `sigreg_decorr_nonneg`, `sigreg_decorr_zero_of_diag` |
 | [`NoemaJEPA/Watchdog.lean`](NoemaJEPA/Watchdog.lean) | `noema_jepa/monitoring/variance_watchdog.py` (`VarianceWatchdog`) | `watchdog_critical_damps_stronger`, `watchdog_step_scale_invariant`, `watchdog_step_think_invariant`, `watchdog_iter_invariants`, `watchdog_damping_monotone`, `watchdog_recovery_monotone`, `watchdog_stable_preserves` |
-| [`NoemaJEPA/Audit.lean`](NoemaJEPA/Audit.lean) | Auditoria de axiomas | Executa `#print axioms` nos principais teoremas de todos os 8 módulos |
+| [`NoemaJEPA/LayerNorm.lean`](NoemaJEPA/LayerNorm.lean) | `nn.LayerNorm` em `SlotAttention`, `FiLM` e `VICRegProjector` | `layerVar_nonneg`, `layerMean_shift`, `layerVar_shift`, `layerNorm_shift_invariant`, `layerNorm_mean_zero`, `layerNorm_var_eq`, `layerNorm_var_lt_one`, `layerNorm_var_one_of_eps_zero`, `layerNorm_scale_invariant_eps_zero`, `layerNorm_batch_independent_energy` |
+| [`NoemaJEPA/STE.lean`](NoemaJEPA/STE.lean) | `noema_jepa/models/quantizer.py` (STE `round()` / `fsqBound`) | `hasDerivAt_tanh`, `hasDerivAt_fsqBound`, `fsqSTEDeriv_pos`, `fsqSTEDeriv_le_halfL`, `fsqSTEDeriv_max_at_neg_shift`, `fsq_round_error_le_half`, `fsq_normalized_quant_error_le` |
+| [`NoemaJEPA/GRU.lean`](NoemaJEPA/GRU.lean) | `noema_jepa/models/encoder.py` (`nn.GRUCell` em `SlotAttention`) | `gru_bound_preservation`, `gruCell_bound_preservation`, `gruCell_unit_hypercube_invariant`, `gruIter_bounded`, `gruCell_contraction_in_prev`, `gruCell_strict_contraction_in_prev` |
+| [`NoemaJEPA/Audit.lean`](NoemaJEPA/Audit.lean) | Auditoria de axiomas | Executa `#print axioms` nos principais teoremas de todos os 11 módulos |
 
 ## Como Compilar e Auditar
 

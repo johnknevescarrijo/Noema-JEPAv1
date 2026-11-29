@@ -10,6 +10,7 @@
 [![Colab Ready](https://img.shields.io/badge/Google%20Colab-T4%20%7C%20L4%20%7C%20A100-F9AB00?style=for-the-badge&logo=googlecolab&logoColor=white)](notebooks/Noema_JEPA_v1_Colab_Guide.ipynb)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34D058?style=for-the-badge)](LICENSE)
 [![Verification Suite](https://img.shields.io/badge/Verification-8%2F8%20Passing-success?style=for-the-badge)](#-quickstart--architecture-verification)
+[![Lean 4 + CI](https://img.shields.io/badge/Lean%204-Verified%20CI-1E88E5?style=for-the-badge)](.github/workflows/ci.yml)
 
 ---
 
