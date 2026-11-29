@@ -1,0 +1,88 @@
+name: CI (Python & Lean 4)
+
+on:
+  push:
+    branches:
+      - main
+      - "feature/**"
+      - "fix/**"
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tests:
+    name: Python Tests & Architecture Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install CPU PyTorch and project dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install -e . pytest
+
+      - name: Run unit tests
+        run: python -m pytest -v
+
+      - name: Run architecture verification suite
+        run: python scripts/verify_architecture.py
+
+  lean-verify:
+    name: Lean 4 + Mathlib4 Verification & Axiom Audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lean
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install elan
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Lean toolchain and Lake packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            lean/.lake
+          key: ${{ runner.os }}-lean-${{ hashFiles('lean/lean-toolchain', 'lean/lake-manifest.json') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-
+
+      - name: Fetch Mathlib4 prebuilt cache
+        run: lake exe cache get
+
+      - name: Build NoemaJEPA Lean library
+        run: lake build
+
+      - name: Check for forbidden sorry, admit, or custom axioms
+        run: |
+          if grep -rnE '\bsorry\b|\badmit\b|^axiom ' NoemaJEPA/ NoemaJEPA.lean; then
+            echo "ERROR: Found forbidden sorry, admit, or custom axiom declaration."
+            exit 1
+          fi
+
+      - name: Run axiom audit (Audit.lean)
+        run: |
+          lake env lean NoemaJEPA/Audit.lean | tee audit.log
+          if grep -q "sorryAx" audit.log; then
+            echo "ERROR: Audit.lean reported sorryAx."
+            exit 1
+          fi
+          rm -f audit.log
